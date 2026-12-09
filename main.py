@@ -4,6 +4,7 @@ from src.preprocessing.extract_annotation_metadata import annotation_pipeline
 from src.preprocessing.extract_metadata import pipeline
 from splitting.train_test import split_dataset
 from splitting.save_splits import save_splits
+from src.model.swin.dataloader import build_dataloaders
 
 
 def auditage_process(df, annotation_df):
@@ -20,6 +21,17 @@ def main():
     # auditage_process(df, annotation_df)
     train_df, val_df, test_df = split_dataset(df)
     save_splits(train_df, val_df, test_df, annotation_df)
+    train_loader, val_loader, test_loader = build_dataloaders()
+
+    images, targets = next(iter(train_loader))
+
+    print("Batch size:", len(images))
+
+    for i, (image, target) in enumerate(zip(images, targets)):
+        print(f"\nImage {i}")
+        print("Shape:", image.shape)
+        print("Bounding boxes:", target["boxes"].shape)
+        print("Labels:", target["labels"])
 
 
 if __name__ == "__main__":
