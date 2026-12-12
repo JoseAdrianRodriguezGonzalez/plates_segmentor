@@ -56,7 +56,10 @@ def extract_annotation_metadata(metadata):
     return annotation_metadata
 
 
-def annotation_pipeline(metadata):
+def annotation_pipeline(metadata, dataset):
     annotation_metadata = extract_annotation_metadata(metadata)
-    df = save_annotation_metadata(annotation_metadata)
+    df = save_annotation_metadata(
+        annotation_metadata,
+        output_path=f"data/metadata/annotation_metadata_{dataset}.csv",
+    )
     return df

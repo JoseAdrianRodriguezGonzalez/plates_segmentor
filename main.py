@@ -16,23 +16,32 @@ def auditage_process(df, annotation_df):
     inspect_multiple_annotations(annotation_df)
 
 
-def prepare_data():
+def prepare_data(dataset: str):
 
-    df = pipeline("./data/raw/cars/")
-    annotation_df = annotation_pipeline(df.to_dict("records"))
+    df = pipeline(f"./data/raw/{dataset}/", dataset)
+    annotation_df = annotation_pipeline(df.to_dict("records"), dataset)
+
     train_df, val_df, test_df = split_dataset(df)
-    save_splits(train_df, val_df, test_df, annotation_df)
+    save_splits(train_df, val_df, test_df, annotation_df, dataset)
 
 
-def run_experiment():
-    train()
-    evaluate_test()
+def swin_plates():
+
+    prepare_data("cars")
+    train("cars")
+    evaluate_test("cars")
+
+
+def charachters_swin():
+    prepare_data("lps")
+    train("lps")
+    evaluate_test("lps")
 
 
 def main():
     # auditage_process(df, annotation_df)
-    prepare_data()
-    run_experiment()
+    # swin_plates()
+    charachters_swin()
 
 
 if __name__ == "__main__":

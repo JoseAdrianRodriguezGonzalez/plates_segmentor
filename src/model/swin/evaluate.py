@@ -54,12 +54,11 @@ def print_metrics(metrics):
     print("-" * 35)
 
 
-def evaluate_test():
+def evaluate_test(dataset):
     device = torch.device(CONFIG.device)
 
     _, _, test_loader = build_dataloaders(
-        batch_size=CONFIG.batch_size,
-        num_workers=CONFIG.num_workers,
+        batch_size=CONFIG.batch_size, num_workers=CONFIG.num_workers, dataset=dataset
     )
 
     checkpoint_path = os.path.join("checkpoints", "swin_faster_rcnn", "best.pth")
