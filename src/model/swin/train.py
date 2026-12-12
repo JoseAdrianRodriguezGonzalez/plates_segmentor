@@ -100,7 +100,7 @@ def save_checkpoint(
     )
 
 
-def train():
+def train(dataset):
     os.makedirs(CHECKPOINT_DIR, exist_ok=True)
 
     device = torch.device(CONFIG.device)
@@ -108,8 +108,7 @@ def train():
     print(f"Device: {device}")
 
     train_loader, val_loader, _ = build_dataloaders(
-        batch_size=CONFIG.batch_size,
-        num_workers=CONFIG.num_workers,
+        batch_size=CONFIG.batch_size, num_workers=CONFIG.num_workers, dataset=dataset
     )
 
     print(f"Training images:   {len(train_loader.dataset)}")

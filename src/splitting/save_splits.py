@@ -2,7 +2,9 @@ import os
 import pandas as pd
 
 
-def save_splits(train_df, val_df, test_df, annotation_df, output_dir="data/splits"):
+def save_splits(
+    train_df, val_df, test_df, annotation_df, dataset, output_dir="data/splits"
+):
     splits = {"train": train_df, "validation": val_df, "test": test_df}
 
     os.makedirs(output_dir, exist_ok=True)
@@ -16,11 +18,13 @@ def save_splits(train_df, val_df, test_df, annotation_df, output_dir="data/split
         ].copy()
 
         # Guardar metadata de imágenes
-        images_df.to_csv(os.path.join(output_dir, f"{name}_images.csv"), index=False)
+        images_df.to_csv(
+            os.path.join(output_dir, f"{name}_images_{dataset}.csv"), index=False
+        )
 
         # Guardar metadata de bounding boxes
         split_annotations.to_csv(
-            os.path.join(output_dir, f"{name}_annotations.csv"), index=False
+            os.path.join(output_dir, f"{name}_annotations_{dataset}.csv"), index=False
         )
 
         # print(f"\n{name.upper()}")

@@ -6,7 +6,7 @@ import torch
 class DetectionConfig:
     # Architecture
     pretrained: bool = True
-    num_classes: int = 2
+    num_classes: int = 37
     out_channels: int = 256
 
     # Image transformations inside Faster R-CNN
