@@ -165,7 +165,7 @@ def train(dataset):
         print(f"Learning rate: {current_lr:.7f}")
 
         save_checkpoint(
-            os.path.join(CHECKPOINT_DIR, "last.pth"),
+            os.path.join(CHECKPOINT_DIR, f"last_{dataset}.pth"),
             model,
             optimizer,
             scheduler,
@@ -177,7 +177,7 @@ def train(dataset):
             best_map = current_map
 
             save_checkpoint(
-                os.path.join(CHECKPOINT_DIR, "best.pth"),
+                os.path.join(CHECKPOINT_DIR, f"best_{dataset}.pth"),
                 model,
                 optimizer,
                 scheduler,

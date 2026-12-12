@@ -61,7 +61,9 @@ def evaluate_test(dataset):
         batch_size=CONFIG.batch_size, num_workers=CONFIG.num_workers, dataset=dataset
     )
 
-    checkpoint_path = os.path.join("checkpoints", "swin_faster_rcnn", "best.pth")
+    checkpoint_path = os.path.join(
+        "checkpoints", "swin_faster_rcnn", f"best_{dataset}.pth"
+    )
 
     if not os.path.isfile(checkpoint_path):
         raise FileNotFoundError(checkpoint_path)

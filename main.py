@@ -40,7 +40,7 @@ def charachters_swin():
 
 def main():
     # auditage_process(df, annotation_df)
-    # swin_plates()
+    swin_plates()
     charachters_swin()
 
 
