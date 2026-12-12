@@ -16,6 +16,7 @@ class SwinTinyBackbone(nn.Module):
             pretrained=pretrained,
             features_only=True,
             out_indices=(0, 1, 2, 3),
+            dynamic_img_size=True,
         )
         self.feature_channels = self.body.feature_info.channels()
         self.feature_reductions = self.body.feature_info.reduction()
