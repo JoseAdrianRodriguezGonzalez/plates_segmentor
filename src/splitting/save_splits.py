@@ -23,6 +23,6 @@ def save_splits(train_df, val_df, test_df, annotation_df, output_dir="data/split
             os.path.join(output_dir, f"{name}_annotations.csv"), index=False
         )
 
-        print(f"\n{name.upper()}")
-        print(f"Images: {len(images_df)}")
-        print(f"Bounding boxes: {len(split_annotations)}")
+        # print(f"\n{name.upper()}")
+        # print(f"Images: {len(images_df)}")
+        # print(f"Bounding boxes: {len(split_annotations)}")
