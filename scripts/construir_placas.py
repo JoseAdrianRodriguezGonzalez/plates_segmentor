@@ -1,3 +1,4 @@
+import argparse
 import csv
 from collections import Counter, defaultdict
 from pathlib import Path
@@ -22,11 +23,18 @@ CORRECCIONES = {
     "BEd28": "CDMA053",
 }
 
+def parsear_args():
+    p = argparse.ArgumentParser()
+    p.add_argument("--salida", default=str(SALIDA_CSV))
+    return p.parse_args()
+
 def main():
+    args = parsear_args()
+    salida_csv = Path(args.salida)
     archivos_split = [
-        ("train", SPLITS_DIR / "train_images.csv"),
-        ("val", SPLITS_DIR / "validation_images.csv"),
-        ("test", SPLITS_DIR / "test_images.csv"),
+        ("train", SPLITS_DIR / "train_images_cars.csv"),
+        ("val", SPLITS_DIR / "validation_images_cars.csv"),
+        ("test", SPLITS_DIR / "test_images_cars.csv"),
     ]
     autos = []
     for sp, ruta_csv in archivos_split:
@@ -122,7 +130,7 @@ def main():
                 fila["repeated"] = True
                 rep_por_split[sp] += 1
 
-    SALIDA_CSV.parent.mkdir(parents=True, exist_ok=True)
+    salida_csv.parent.mkdir(parents=True, exist_ok=True)
     campos = [
         "split",
         "image_path",
@@ -133,7 +141,7 @@ def main():
         "rows",
         "repeated",
     ]
-    with SALIDA_CSV.open("w", encoding="utf-8", newline="") as f:
+    with salida_csv.open("w", encoding="utf-8", newline="") as f:
         escritor = csv.DictWriter(f, fieldnames=campos)
         escritor.writeheader()
         escritor.writerows(filas)
@@ -146,7 +154,7 @@ def main():
     autos_split = Counter(sp for sp, _, _ in autos)
     placas_split = Counter(f["split"] for f in filas if f["lp_image_path"])
 
-    print(f"guardado: {SALIDA_CSV.as_posix()} filas={len(filas)}")
+    print(f"guardado: {salida_csv.as_posix()} filas={len(filas)}")
     print(f"emparejamiento tol_px={TOL_PX} umbral_mae={UMBRAL_MAE}")
     print(f"emparejados: {len(res['emparejados'])}")
     print(f"cajas_auto_sin_pareja: {len(res['cajas_sin_pareja'])}")
