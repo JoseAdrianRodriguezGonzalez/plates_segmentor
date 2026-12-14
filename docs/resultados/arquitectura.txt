@@ -1,0 +1,27 @@
+modelo=yolo11n.pt imgsz=640 capas=24 parametros_totales=2624080
+backbone_params=1365472 neck_params=793696 cabeza_params=464912
+indice,seccion,tipo,parametros,stride
+0,backbone,Conv,464,2
+1,backbone,Conv,4672,4
+2,backbone,C3k2,6640,4
+3,backbone,Conv,36992,8
+4,backbone,C3k2,26080,8
+5,backbone,Conv,147712,16
+6,backbone,C3k2,87040,16
+7,backbone,Conv,295424,32
+8,backbone,C3k2,346112,32
+9,backbone,SPPF,164608,32
+10,backbone,C2PSA,249728,32
+11,neck,Upsample,0,16
+12,neck,Concat,0,16
+13,neck,C3k2,111296,16
+14,neck,Upsample,0,8
+15,neck,Concat,0,8
+16,neck,C3k2,32096,8
+17,neck,Conv,36992,16
+18,neck,Concat,0,16
+19,neck,C3k2,86720,16
+20,neck,Conv,147712,32
+21,neck,Concat,0,32
+22,neck,C3k2,378880,32
+23,cabeza,Detect,464912,8,16,32

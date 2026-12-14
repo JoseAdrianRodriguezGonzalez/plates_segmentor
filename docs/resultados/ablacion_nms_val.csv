@@ -1,0 +1,13 @@
+metodo,iou_nms,subconjunto,imagenes,ap50,precision,recall,f1
+propio,0.5,con_repetidas,210,0.9665,0.9619,0.9439,0.9528
+propio,0.5,sin_repetidas,194,0.9635,0.9588,0.9394,0.949
+ultralytics,0.5,con_repetidas,210,0.9665,0.9619,0.9439,0.9528
+ultralytics,0.5,sin_repetidas,194,0.9635,0.9588,0.9394,0.949
+propio,0.6,con_repetidas,210,0.9663,0.9619,0.9439,0.9528
+propio,0.6,sin_repetidas,194,0.9633,0.9588,0.9394,0.949
+ultralytics,0.6,con_repetidas,210,0.9663,0.9619,0.9439,0.9528
+ultralytics,0.6,sin_repetidas,194,0.9633,0.9588,0.9394,0.949
+propio,0.7,con_repetidas,210,0.9658,0.9619,0.9439,0.9528
+propio,0.7,sin_repetidas,194,0.9627,0.9588,0.9394,0.949
+ultralytics,0.7,con_repetidas,210,0.9658,0.9619,0.9439,0.9528
+ultralytics,0.7,sin_repetidas,194,0.9627,0.9588,0.9394,0.949
