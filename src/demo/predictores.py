@@ -10,6 +10,7 @@ from classic.evaluar import leer_bgr
 from classic.localizar import localizar_placas, recortar_candidato
 from classic.reordenar import cargar_reordenador, reordenar_candidatos
 from classic.segmentar import segmentar_caracteres
+from ocr.mejoras import leer_placa_mejorada
 from ocr.modelo import cargar_modelo_ocr, leer_placa
 
 # convierte ruta, PIL o arreglo BGR en pareja (PIL RGB, numpy BGR)
@@ -43,7 +44,7 @@ class PredictorBase:
     def predecir(self, imagen):
         raise NotImplementedError
 
-# pipeline YOLO11n + CRNN con umbral fijo elegido en val
+# pipeline YOLO11n + CRNN con umbral fijo elegido en val (con opcion v2: ensamble + TTA)
 class PredictorYoloCrnn(PredictorBase):
     nombre = "yolo_crnn"
 
@@ -54,18 +55,34 @@ class PredictorYoloCrnn(PredictorBase):
         conf=0.44,
         iou_nms=0.7,
         imgsz=640,
+        usar_v2=False,
+        ocr_v2_weights=(
+            "outputs/ocr/exp/V2_s42/best.pt",
+            "outputs/ocr/exp/V2_s43/best.pt",
+            "outputs/ocr/exp/V2_s44/best.pt",
+        ),
     ):
         self.det_path = Path(det_weights)
-        self.ocr_path = Path(ocr_weights)
-        faltantes = [p.as_posix() for p in (self.det_path, self.ocr_path) if not p.exists()]
+        self.usar_v2 = bool(usar_v2)
+        if self.usar_v2:
+            self.ocr_paths = [Path(p) for p in ocr_v2_weights]
+            requeridos = [self.det_path] + self.ocr_paths
+            etiqueta = "yolo_crnn_v2"
+        else:
+            self.ocr_path = Path(ocr_weights)
+            self.ocr_paths = [self.ocr_path]
+            requeridos = [self.det_path, self.ocr_path]
+            etiqueta = "yolo_crnn"
+        faltantes = [p.as_posix() for p in requeridos if not p.exists()]
         if faltantes:
-            raise FileNotFoundError(f"faltan pesos para yolo_crnn: {', '.join(faltantes)}")
+            raise FileNotFoundError(f"faltan pesos para {etiqueta}: {', '.join(faltantes)}")
         self.conf = conf
         self.iou_nms = iou_nms
         self.imgsz = imgsz
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         self.det_modelo = YOLO(str(self.det_path))
-        self.ocr_modelo = cargar_modelo_ocr(self.ocr_path, self.device)
+        self.ocr_modelos = [cargar_modelo_ocr(p, self.device) for p in self.ocr_paths]
+        self.ocr_modelo = self.ocr_modelos[0]
 
     def predecir(self, imagen):
         rgb, bgr = _cargar_rgb_y_bgr(imagen)
@@ -90,9 +107,37 @@ class PredictorYoloCrnn(PredictorBase):
             if x2 <= x1 or y2 <= y1:
                 continue
             rec = rgb.crop((int(round(x1)), int(round(y1)), int(round(x2)), int(round(y2))))
-            texto = leer_placa(self.ocr_modelo, rec, self.device)
+            if self.usar_v2:
+                texto = leer_placa_mejorada(self.ocr_modelos, rec, self.device, usar_tta=True, doble_lectura=False)
+            else:
+                texto = leer_placa(self.ocr_modelo, rec, self.device)
             salida.append(((x1, y1, x2, y2), texto, float(score)))
         return salida
+
+# variante v2 de YOLO + CRNN: ensamble de 3 semillas V2 + TTA de 5 vistas
+class PredictorYoloCrnnV2(PredictorYoloCrnn):
+    nombre = "yolo_crnn_v2"
+
+    def __init__(
+        self,
+        det_weights="outputs/yolo_det/train/weights/best.pt",
+        ocr_v2_weights=(
+            "outputs/ocr/exp/V2_s42/best.pt",
+            "outputs/ocr/exp/V2_s43/best.pt",
+            "outputs/ocr/exp/V2_s44/best.pt",
+        ),
+        conf=0.44,
+        iou_nms=0.7,
+        imgsz=640,
+    ):
+        super().__init__(
+            det_weights=det_weights,
+            conf=conf,
+            iou_nms=iou_nms,
+            imgsz=imgsz,
+            usar_v2=True,
+            ocr_v2_weights=ocr_v2_weights,
+        )
 
 # pipeline clasico: localizacion + segmentacion + clasificador de caracteres (con opcion de reordenado)
 class PredictorClasico(PredictorBase):
@@ -149,6 +194,7 @@ class PredictorClasicoReordenado(PredictorClasico):
 # registro de pipelines disponibles (para agregar faster_rcnn basta anadir una clase aqui)
 PREDICTORES = {
     "yolo_crnn": PredictorYoloCrnn,
+    "yolo_crnn_v2": PredictorYoloCrnnV2,
     "clasico": PredictorClasico,
     "clasico_reordenado": PredictorClasicoReordenado,
 }

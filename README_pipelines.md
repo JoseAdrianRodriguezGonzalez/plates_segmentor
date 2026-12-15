@@ -175,35 +175,49 @@ uv run --no-sync python src/classic/reordenar.py --evaluar_val
 
 ## 6. Evaluacion final
 
-Evalua los pipelines (`yolo_crnn` con promedio de las 3 semillas `V2`, `clasico` y `clasico_reordenado`) con los umbrales fijos elegidos en `val`, con y sin repetidas, y guarda `outputs/final/metricas_{split}.csv`:
+Evalua los pipelines v1 (`yolo_crnn` con promedio de las 3 semillas `V2`, `clasico` y `clasico_reordenado`) con los umbrales fijos elegidos en `val`, con y sin repetidas, y guarda `outputs/final/metricas_{split}.csv`:
 
 ```bash
 uv run --no-sync python scripts/evaluar_final.py --split val
+```
+
+Evalua el pipeline `yolo_crnn_v2` (ensamble de `V2_s42`, `V2_s43` y `V2_s44` + TTA de 5 vistas en `src/ocr/mejoras.py`, con el mismo detector YOLO11n y umbral `0.44`) y guarda `outputs/final/metricas_{split}_v2.csv`:
+
+```bash
+uv run --no-sync python scripts/evaluar_final_v2.py --split val
 ```
 
 La evaluacion definitiva en `test` solo debe ejecutarse una vez al cierre del proyecto con confirmacion explicita:
 
 ```bash
 uv run --no-sync python scripts/evaluar_final.py --split test --confirmar
+uv run --no-sync python scripts/evaluar_final_v2.py --split test --confirmar
 ```
+
+Las tablas de resultados verificables de `val` y `test` estan copiadas en `docs/resultados/`:
+- `docs/resultados/metricas_val.csv` y `docs/resultados/metricas_test.csv` (pipelines v1: `yolo_crnn`, `clasico` y `clasico_reordenado`)
+- `docs/resultados/metricas_val_v2.csv` y `docs/resultados/metricas_test_v2.csv` (pipeline `yolo_crnn_v2`)
 
 ## 7. Demo grafica (Tkinter)
 
 ### Pesos preentrenados (para correr la demo sin reentrenar)
 
-Los pesos no estan versionados en el repositorio. Descarga `pesos_demo_entrega.zip` desde Google Drive y descomprimelo en la raiz del proyecto:
+Los pesos no estan versionados en el repositorio. Descarga los pesos desde Google Drive (`pesos_demo_entrega.zip`, que incluye las tres semillas de CRNN necesarias para el ensamble `yolo_crnn_v2`, o `pesos_v2_semillas.zip` si ya tienes los pesos base) y descomprimelos en la raiz del proyecto:
 
 - Google Drive: https://drive.google.com/drive/u/1/folders/1-QUGsg5i6oKIBJFkhS2jSDO7BDFiUmHv
 
 Deben quedar estas rutas exactas:
 - `outputs/yolo_det/train/weights/best.pt` (detector YOLO11n)
-- `outputs/ocr/final/best.pt` (CRNN V2 final)
+- `outputs/ocr/final/best.pt` (CRNN V2 final, usada por `yolo_crnn`)
+- `outputs/ocr/exp/V2_s42/best.pt` (semilla 42 de CRNN V2, requerida por el ensamble `yolo_crnn_v2`)
+- `outputs/ocr/exp/V2_s43/best.pt` (semilla 43 de CRNN V2, requerida por el ensamble `yolo_crnn_v2`)
+- `outputs/ocr/exp/V2_s44/best.pt` (semilla 44 de CRNN V2, requerida por el ensamble `yolo_crnn_v2`)
 - `outputs/classic/clasificador_caracteres.joblib` (clasificador HOG + SVM)
 - `outputs/classic/reordenador.joblib` (reordenador logistico de candidatos)
 
 ### Ejecucion de la demo
 
-Lanza la interfaz para abrir una imagen, elegir pipeline (`yolo_crnn`, `clasico` o `clasico_reordenado`), ver la caja detectada, el recorte de la placa, el texto predicho y el tiempo de ejecucion, y registrar el resultado en `outputs/registro.csv`:
+Lanza la interfaz para abrir una imagen, elegir pipeline (`yolo_crnn`, `yolo_crnn_v2`, `clasico` o `clasico_reordenado`), ver la caja detectada, el recorte de la placa, el texto predicho y el tiempo de ejecucion, y registrar el resultado en `outputs/registro.csv`:
 
 ```bash
 uv run --no-sync python src/demo/app.py
@@ -212,7 +226,7 @@ uv run --no-sync python src/demo/app.py
 Tambien admite precargar una imagen y pipeline desde linea de comandos:
 
 ```bash
-uv run --no-sync python src/demo/app.py --imagen ruta/auto.jpg --pipeline yolo_crnn
+uv run --no-sync python src/demo/app.py --imagen ruta/auto.jpg --pipeline yolo_crnn_v2
 ```
 
 Para integrar otro detector, implementa una subclase de `PredictorBase` en `src/demo/predictores.py` con `predecir(imagen)` devolviendo `(caja, texto, confianza)` y registrala en `PREDICTORES`.
