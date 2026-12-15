@@ -13,7 +13,7 @@ uv sync --frozen
 uv pip install -r requirements-extra.txt
 ```
 
-### Entorno local con GPU RTX 5060 (`sm_120`)
+### Entorno local con GPU (`sm_120`)
 
 - `uv.lock` fija `torch` y `torchvision` desde el indice `cu126`.
 - Las GPU con arquitectura `sm_120` (como RTX 5060) requieren `cu130` (o `cu128` superior).
