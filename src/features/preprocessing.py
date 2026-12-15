@@ -9,29 +9,41 @@ import cv2
 import numpy as np
 
 
-def _validate_image(image: np.ndarray) -> np.ndarray:
-    """Validate that an input is a non-empty NumPy image array."""
+def validate_image(image: np.ndarray, name: str = "Input image") -> np.ndarray:
+    """Validate that an input is a non-empty NumPy image array.
+
+    Args:
+        image (np.ndarray): Candidate image array.
+        name (str): Label used in error messages.
+
+    Returns:
+        np.ndarray: The validated image, unchanged.
+
+    Raises:
+        ValueError: If the image is ``None``, empty, not an ndarray, or has an
+            unsupported shape/channel count.
+    """
     if image is None:
-        raise ValueError("Input image is None. Provide a valid NumPy/OpenCV image.")
+        raise ValueError(f"{name} is None. Provide a valid NumPy/OpenCV image.")
 
     if not isinstance(image, np.ndarray):
         raise ValueError(
-            f"Input image must be a numpy.ndarray, got {type(image).__name__}."
+            f"{name} must be a numpy.ndarray, got {type(image).__name__}."
         )
 
     if image.size == 0:
-        raise ValueError("Input image is empty. Provide a non-empty image array.")
+        raise ValueError(f"{name} is empty. Provide a non-empty image array.")
 
     if image.ndim not in (2, 3):
         raise ValueError(
-            f"Unsupported image shape {image.shape}. Expected (H, W) or (H, W, C)."
+            f"Unsupported shape for {name}: {image.shape}. Expected (H, W) or "
+            "(H, W, C)."
         )
 
     if image.ndim == 3 and image.shape[2] not in (1, 3, 4):
         raise ValueError(
-            "Unsupported image shape "
-            f"{image.shape}. Expected a grayscale image (H, W), (H, W, 1), "
-            "or a color image with 3 channels (H, W, 3)."
+            f"Unsupported shape for {name}: {image.shape}. Expected a grayscale "
+            "image (H, W) or a color image with 1, 3 or 4 channels."
         )
 
     return image
@@ -45,8 +57,9 @@ def to_grayscale(image: np.ndarray) -> np.ndarray:
 
     Args:
         image (np.ndarray): Input image as a NumPy/OpenCV array. Supported
-            shapes are ``(H, W)`` for grayscale images and ``(H, W, 3)`` for
-            BGR (or RGB) color images.
+            shapes are ``(H, W)`` for grayscale images, ``(H, W, 1)`` for
+            single-channel arrays and ``(H, W, 3)``/``(H, W, 4)`` for BGR or
+            BGRA color images.
 
     Returns:
         np.ndarray: Grayscale image with shape ``(H, W)`` and dtype ``uint8``.
@@ -60,24 +73,17 @@ def to_grayscale(image: np.ndarray) -> np.ndarray:
         >>> to_grayscale(img).shape
         (1, 1)
     """
-    _validate_image(image)
+    validate_image(image)
 
     if image.ndim == 2:
         gray = image.copy()
-    elif image.ndim == 3 and image.shape[2] == 1:
+    elif image.shape[2] == 1:
         gray = image[:, :, 0].copy()
-    elif image.ndim == 3 and image.shape[2] == 3:
+    elif image.shape[2] == 3:
         # OpenCV uses BGR channel order by default.
         gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-    elif image.ndim == 3 and image.shape[2] == 4:
-        # Handle BGRA images defensively.
+    else:  # 4 channels (BGRA).
         gray = cv2.cvtColor(image, cv2.COLOR_BGRA2GRAY)
-    else:
-        raise ValueError(
-            "Unsupported image shape "
-            f"{image.shape}. Expected a grayscale image (H, W) or a 3-channel "
-            "color image (H, W, 3)."
-        )
 
     if gray.dtype != np.uint8:
         gray = np.clip(gray, 0, 255).astype(np.uint8)
@@ -116,7 +122,10 @@ def apply_clahe(
     if (
         not isinstance(tile_grid_size, (tuple, list))
         or len(tile_grid_size) != 2
-        or not all(isinstance(v, int) and not isinstance(v, bool) and v > 0 for v in tile_grid_size)
+        or not all(
+            isinstance(v, int) and not isinstance(v, bool) and v > 0
+            for v in tile_grid_size
+        )
     ):
         raise ValueError(
             "tile_grid_size must be a tuple/list of two positive integers, "
@@ -162,7 +171,7 @@ def apply_bilateral_filter(
     Raises:
         ValueError: If the image or parameters are invalid.
     """
-    _validate_image(image)
+    validate_image(image)
 
     if not isinstance(d, int) or isinstance(d, bool) or d < 0:
         raise ValueError(f"d must be an integer >= 0, got {d!r}.")
@@ -230,7 +239,9 @@ def preprocess_image(
         ValueError: If inputs/parameters are invalid.
     """
     if not isinstance(use_clahe, bool):
-        raise ValueError(f"use_clahe must be a boolean, got {type(use_clahe).__name__}.")
+        raise ValueError(
+            f"use_clahe must be a boolean, got {type(use_clahe).__name__}."
+        )
     if not isinstance(use_bilateral, bool):
         raise ValueError(
             f"use_bilateral must be a boolean, got {type(use_bilateral).__name__}."
