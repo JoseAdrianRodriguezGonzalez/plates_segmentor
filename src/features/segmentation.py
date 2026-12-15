@@ -9,7 +9,7 @@ from __future__ import annotations
 import cv2
 import numpy as np
 
-from .preprocessing import apply_clahe, to_grayscale
+from .preprocessing import apply_clahe, to_grayscale, validate_image
 
 
 def enhance_contrast_for_segmentation(
@@ -416,3 +416,293 @@ def filter_character_components(
     if return_rejected:
         return kept, rejected
     return kept
+
+
+def _component_sort_key(component: object, index: int) -> tuple[int, int, int]:
+    """Return a left-to-right sort key for a component."""
+    (x, y, _w, _h), _area = _extract_component_bbox_and_area(component)
+    return (int(x), int(y), int(index))
+
+
+def sort_components_left_to_right(
+    components: list[object] | tuple[object, ...],
+) -> list[object]:
+    """Sort character-like components from left to right.
+
+    Components are ordered primarily by bbox ``x`` coordinate and secondarily by
+    ``y`` to produce a deterministic horizontal sequence.
+
+    Args:
+        components (list[object] | tuple[object, ...]): Components in any format
+            supported by ``_extract_component_bbox_and_area`` (contours, bbox
+            tuples/lists, connected-component stat rows, or dicts).
+
+    Returns:
+        list[object]: New list with the same component objects sorted
+        left-to-right.
+
+    Raises:
+        ValueError: If ``components`` is not a list/tuple or a component cannot
+            be interpreted as a geometric component.
+    """
+    if not isinstance(components, (list, tuple)):
+        raise ValueError(
+            "components must be a list or tuple, "
+            f"got {type(components).__name__}."
+        )
+
+    indexed = list(enumerate(components))
+    try:
+        indexed.sort(key=lambda pair: _component_sort_key(pair[1], pair[0]))
+    except (ValueError, TypeError) as exc:
+        raise ValueError(f"Could not sort components: {exc}") from exc
+
+    return [component for _idx, component in indexed]
+
+
+def extract_character_crops(
+    image: np.ndarray,
+    components: list[object] | tuple[object, ...],
+    padding: int = 2,
+) -> list[dict[str, object]]:
+    """Extract ordered character crops from a plate image.
+
+    Components are sorted left-to-right before extraction so the returned
+    sequence matches reading order for a single-row plate crop.
+
+    Args:
+        image (np.ndarray): Plate image/crop (grayscale or color).
+        components (list[object] | tuple[object, ...]): Character component
+            candidates.
+        padding (int): Pixels of padding added around each bbox before cropping.
+            The padded box is clamped to image boundaries.
+
+    Returns:
+        list[dict[str, object]]: Ordered crops. Each item contains:
+            - ``bbox``: original component bbox ``(x, y, w, h)``.
+            - ``crop``: cropped image patch as ``np.ndarray``.
+            - ``centroid``: bbox centroid ``(cx, cy)`` as floats.
+            - ``area``: component area as float.
+            - ``label_id``: component label/id when available, else ``None``.
+
+    Raises:
+        ValueError: If inputs are invalid.
+    """
+    validate_image(image, name="image")
+
+    if not isinstance(padding, int) or isinstance(padding, bool) or padding < 0:
+        raise ValueError(f"padding must be an integer >= 0, got {padding!r}.")
+
+    ordered = sort_components_left_to_right(components)
+    img_h, img_w = image.shape[:2]
+    crops: list[dict[str, object]] = []
+
+    for component in ordered:
+        (x, y, w, h), area = _extract_component_bbox_and_area(component)
+
+        x1 = max(0, int(x) - padding)
+        y1 = max(0, int(y) - padding)
+        x2 = min(int(img_w), int(x + w) + padding)
+        y2 = min(int(img_h), int(y + h) + padding)
+
+        if x2 <= x1 or y2 <= y1:
+            # Skip degenerate/empty crop after clamping.
+            continue
+
+        crop = image[y1:y2, x1:x2].copy()
+        centroid = (float(x) + (float(w) / 2.0), float(y) + (float(h) / 2.0))
+
+        label_id = None
+        if isinstance(component, dict):
+            for key in ("label_id", "label", "id"):
+                if key in component:
+                    label_id = component[key]
+                    break
+
+        crops.append(
+            {
+                "bbox": (int(x), int(y), int(w), int(h)),
+                "crop": crop,
+                "centroid": centroid,
+                "area": float(area),
+                "label_id": label_id,
+            }
+        )
+
+    return crops
+
+
+def _build_labels_visualization(labels: np.ndarray) -> np.ndarray:
+    """Create a debug BGR visualization for connected-component labels."""
+    labels_arr = np.asarray(labels)
+    if labels_arr.ndim != 2:
+        labels_arr = labels_arr.squeeze()
+    if labels_arr.ndim != 2:
+        raise ValueError("labels must be a 2D array for visualization.")
+
+    max_label = int(labels_arr.max()) if labels_arr.size else 0
+    if max_label <= 0:
+        return np.zeros((labels_arr.shape[0], labels_arr.shape[1], 3), dtype=np.uint8)
+
+    # Deterministic pseudo-colors per label (background stays black).
+    labels_u8 = ((labels_arr.astype(np.int32) * 37) % 256).astype(np.uint8)
+    vis = cv2.applyColorMap(labels_u8, cv2.COLORMAP_TURBO)
+    vis[labels_arr == 0] = (0, 0, 0)
+    return vis
+
+
+def segment_characters(
+    plate_image: np.ndarray,
+    return_debug: bool = False,
+    **kwargs,
+) -> list[dict[str, object]] | tuple[list[dict[str, object]], dict[str, object]]:
+    """Segment character candidates from a license-plate crop.
+
+    Pipeline:
+    1. Contrast enhancement.
+    2. Binarization.
+    3. Connected-components extraction.
+    4. Geometric filtering.
+    5. Left-to-right ordering.
+    6. Character crop extraction.
+
+    Args:
+        plate_image (np.ndarray): Cropped plate image (BGR or grayscale).
+        return_debug (bool): If ``True``, return ``(characters, debug)`` where
+            ``debug`` contains intermediate images and filtering details.
+        **kwargs: Optional pipeline parameters.
+            Enhancement: ``enhance_method`` ("clahe"/"normalize"),
+            ``clip_limit``, ``tile_grid_size``.
+            Binarization: ``binarize_method`` ("otsu"/"adaptive_gaussian"/
+            "adaptive_mean"), ``invert``, ``block_size``, ``c``.
+            Filtering: ``min_area``, ``max_area_ratio``, ``min_aspect_ratio``,
+            ``max_aspect_ratio``, ``min_height_ratio``, ``max_height_ratio``.
+            Extraction: ``padding``.
+            Components: ``connectivity`` (4 or 8).
+
+    Returns:
+        list[dict[str, object]] | tuple[list[dict[str, object]], dict[str, object]]:
+        Ordered list of segmented character dicts with keys ``bbox``, ``crop``,
+        ``centroid``, ``area``, and ``label_id``. Returns an empty list when no
+        characters are found. If ``return_debug`` is ``True``, also returns a
+        debug dictionary with intermediate images and diagnostics.
+    """
+    if not isinstance(return_debug, bool):
+        raise ValueError(
+            f"return_debug must be a boolean, got {type(return_debug).__name__}."
+        )
+
+    validate_image(plate_image, name="plate_image")
+    gray = to_grayscale(plate_image)
+
+    enhance_method = kwargs.pop("enhance_method", "clahe")
+    clip_limit = kwargs.pop("clip_limit", 2.0)
+    tile_grid_size = kwargs.pop("tile_grid_size", (8, 8))
+
+    binarize_method = kwargs.pop("binarize_method", "otsu")
+    invert = kwargs.pop("invert", False)
+    block_size = kwargs.pop("block_size", 15)
+    c = kwargs.pop("c", 5)
+
+    min_area = kwargs.pop("min_area", 80)
+    max_area_ratio = kwargs.pop("max_area_ratio", 0.3)
+    min_aspect_ratio = kwargs.pop("min_aspect_ratio", 0.1)
+    max_aspect_ratio = kwargs.pop("max_aspect_ratio", 1.2)
+    min_height_ratio = kwargs.pop("min_height_ratio", 0.25)
+    max_height_ratio = kwargs.pop("max_height_ratio", 0.98)
+
+    padding = kwargs.pop("padding", 2)
+    connectivity = kwargs.pop("connectivity", 8)
+
+    if kwargs:
+        unknown = ", ".join(sorted(kwargs.keys()))
+        raise ValueError(f"Unknown segment_characters argument(s): {unknown}")
+
+    if not isinstance(connectivity, int) or connectivity not in (4, 8):
+        raise ValueError(f"connectivity must be 4 or 8, got {connectivity!r}.")
+
+    enhanced = enhance_contrast_for_segmentation(
+        gray,
+        method=enhance_method,
+        clip_limit=clip_limit,
+        tile_grid_size=tile_grid_size,
+    )
+    binary = binarize_characters(
+        enhanced,
+        method=binarize_method,
+        invert=invert,
+        block_size=block_size,
+        c=c,
+    )
+
+    num_labels, labels, stats, centroids = cv2.connectedComponentsWithStats(
+        binary,
+        connectivity=connectivity,
+    )
+
+    components: list[dict[str, object]] = []
+    for label in range(1, int(num_labels)):
+        x, y, w, h, area = stats[label]
+        components.append(
+            {
+                "label_id": int(label),
+                "bbox": (int(x), int(y), int(w), int(h)),
+                "area": float(area),
+                "centroid": (float(centroids[label][0]), float(centroids[label][1])),
+            }
+        )
+
+    kept_components, rejected_components = filter_character_components(
+        components,
+        image_shape=binary.shape,
+        min_area=min_area,
+        max_area_ratio=max_area_ratio,
+        min_aspect_ratio=min_aspect_ratio,
+        max_aspect_ratio=max_aspect_ratio,
+        min_height_ratio=min_height_ratio,
+        max_height_ratio=max_height_ratio,
+        return_rejected=True,
+    )
+    ordered_components = sort_components_left_to_right(kept_components)
+    characters = extract_character_crops(
+        plate_image,
+        ordered_components,
+        padding=padding,
+    )
+
+    # Ensure deterministic left-to-right ordering in the final output.
+    characters.sort(key=lambda item: (int(item["bbox"][0]), int(item["bbox"][1])))
+
+    if return_debug:
+        labels_vis = _build_labels_visualization(labels)
+        debug = {
+            "enhanced": enhanced,
+            "binary": binary,
+            "labels": labels,
+            "labels_vis": labels_vis,
+            "num_labels": int(num_labels),
+            "components_total": len(components),
+            "components_kept": len(ordered_components),
+            "components_rejected": len(rejected_components),
+            "rejected": rejected_components,
+            "params": {
+                "enhance_method": enhance_method,
+                "clip_limit": clip_limit,
+                "tile_grid_size": tile_grid_size,
+                "binarize_method": binarize_method,
+                "invert": invert,
+                "block_size": block_size,
+                "c": c,
+                "min_area": min_area,
+                "max_area_ratio": max_area_ratio,
+                "min_aspect_ratio": min_aspect_ratio,
+                "max_aspect_ratio": max_aspect_ratio,
+                "min_height_ratio": min_height_ratio,
+                "max_height_ratio": max_height_ratio,
+                "padding": padding,
+                "connectivity": connectivity,
+            },
+        }
+        return characters, debug
+
+    return characters
