@@ -248,6 +248,22 @@ def filter_character_components(
     max_area = float(max_area_ratio) * image_area
     effective_min_area = max(float(min_area), float(min_area_ratio) * image_area)
 
+    # Adapt thresholds for small/variable crops (preprocessed plates can be tiny).
+    adaptive_min_h = float(min_height_ratio)
+    adaptive_min_area = float(effective_min_area)
+    adaptive_border_margin = int(border_margin)
+    if image_area < 25000:
+        adaptive_min_h = min(adaptive_min_h, 0.20)
+        adaptive_min_area = min(adaptive_min_area, max(6.0, 0.0015 * image_area))
+        adaptive_border_margin = min(adaptive_border_margin, 1)
+    if image_area < 12000:
+        adaptive_min_h = min(adaptive_min_h, 0.16)
+        adaptive_min_area = min(adaptive_min_area, max(4.0, 0.0012 * image_area))
+    if image_area < 6000:
+        adaptive_min_h = min(adaptive_min_h, 0.12)
+        adaptive_min_area = min(adaptive_min_area, max(3.0, 0.0010 * image_area))
+        adaptive_border_margin = 0
+
     kept: list[object] = []
     rejected: list[dict[str, object]] = []
 
@@ -266,28 +282,27 @@ def filter_character_components(
             reasons.append("non_positive_size")
         if x < 0 or y < 0 or x + w > img_w or y + h > img_h:
             reasons.append("out_of_bounds")
-        if area < effective_min_area:
+        if area < adaptive_min_area:
             reasons.append("area_too_small")
         if area > max_area:
             reasons.append("area_too_large")
         if w > img_w or h > img_h:
             reasons.append("size_exceeds_image")
 
-        touches = _touches_border((x, y, w, h), image_shape, border_margin)
+        touches = _touches_border((x, y, w, h), image_shape, adaptive_border_margin)
         if reject_border_touching and touches:
             # Smart border rule: keep char-sized components touching the edge
             # (often first/last char), reject only frame-like blobs.
             frame_like = (
                 area > 0.35 * image_area
-                or (height_ratio < 0.30 and aspect_ratio > 2.5)
-                or (height_ratio > 0.95 and aspect_ratio > 1.5)
-                or ((x <= border_margin or (x + w) >= (img_w - border_margin)) and aspect_ratio > 1.4 and height_ratio < 0.45)
+                or (height_ratio < 0.18 and aspect_ratio > 2.5)
+                or (height_ratio > 0.97 and aspect_ratio > 1.5)
+                or ((x <= adaptive_border_margin or (x + w) >= (img_w - adaptive_border_margin)) and aspect_ratio > 1.6 and height_ratio < 0.35)
             )
             char_like_edge = (
-                0.25 <= height_ratio <= 0.98
-                and 0.08 <= aspect_ratio <= 1.2
-                and area >= effective_min_area
-                and area <= max_area
+                adaptive_min_h <= height_ratio <= float(max_height_ratio)
+                and float(min_aspect_ratio) <= aspect_ratio <= float(max_aspect_ratio)
+                and area >= adaptive_min_area
             )
             if frame_like or not char_like_edge:
                 reasons.append("touches_border_frame")
@@ -296,7 +311,7 @@ def filter_character_components(
         if h > 0 and (aspect_ratio < float(min_aspect_ratio) or aspect_ratio > float(max_aspect_ratio)):
             reasons.append("aspect_ratio_out_of_range")
 
-        if h > 0 and (height_ratio < float(min_height_ratio) or height_ratio > float(max_height_ratio)):
+        if h > 0 and (height_ratio < adaptive_min_h or height_ratio > float(max_height_ratio)):
             reasons.append("height_ratio_out_of_range")
 
         if reasons:
@@ -727,9 +742,12 @@ def _score_segmentation_attempt(
     }
 
 
-def _resolve_border_margin(image_shape: tuple[int, ...], border_margin_ratio: float, min_margin: int = 1) -> int:
+def _resolve_border_margin(image_shape: tuple[int, ...], border_margin_ratio: float, min_margin: int = 0) -> int:
     h, w = int(image_shape[0]), int(image_shape[1])
     margin = int(round(min(h, w) * float(border_margin_ratio)))
+    if min(h, w) < 40:
+        # tiny crops: don't erase edge characters
+        return 0
     return max(int(min_margin), margin)
 
 
@@ -885,8 +903,14 @@ def _try_recover_missing_chars(
     image_shape: tuple[int, ...],
     *,
     max_insert: int = 2,
+    expected_min: int = 6,
 ) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
-    """Recover missing chars by re-binarizing large gaps (evidence of pixels only)."""
+    """Recover missing chars by re-binarizing large gaps (evidence of pixels only).
+
+    Runs when there are >=2 anchor chars and the sequence is shorter than a full
+    plate or shows a large spacing gap. A gap is considered when it is
+    meaningfully larger than the typical inter-char gap (or ~0.85*pitch).
+    """
     if len(characters) < 2 or len(characters) >= 8:
         return list(characters), []
     chars = sorted(characters, key=lambda c: (int(c["bbox"][1]), int(c["bbox"][0])))
@@ -896,58 +920,68 @@ def _try_recover_missing_chars(
     ys = [int(c["bbox"][1]) for c in chars]
     median_w = float(np.median(ws))
     median_h = float(np.median(hs))
-    median_gap = float(np.median([xs[i+1] - (xs[i]+ws[i]) for i in range(len(chars)-1)])) if len(chars) > 1 else median_w*0.2
+    gaps = [xs[i + 1] - (xs[i] + ws[i]) for i in range(len(chars) - 1)]
+    median_gap = float(np.median(gaps)) if gaps else median_w * 0.2
     pitch = median_w + max(0.0, median_gap)
     if pitch <= 1:
         return list(chars), []
     img_h, img_w = image_shape[:2]
-    insertions = []
+    insertions: list[dict[str, object]] = []
     added: list[dict[str, object]] = []
-    for i in range(len(chars)-1):
+    need_more = len(chars) < int(expected_min)
+    for i in range(len(chars) - 1):
         x0 = xs[i] + ws[i]
-        x1 = xs[i+1]
+        x1 = xs[i + 1]
         gap = x1 - x0
-        if gap < 1.6 * pitch:
+        # Trigger on a clear missing-char gap (typical 1-char hole) or when short.
+        gap_threshold = max(0.85 * pitch, median_gap + 0.55 * median_w, 0.75 * median_w)
+        if gap < gap_threshold and not (need_more and gap > 0.65 * pitch):
             continue
-        slots = min(max_insert, int(round(gap / max(pitch,1.0))) - 1)
-        slots = max(1, min(slots, 2))
+        slots = int(round(gap / max(pitch, 1.0)))
+        if slots < 1:
+            slots = 1
+        slots = max(1, min(slots, max_insert, 8 - len(chars) - len(added)))
         for s in range(slots):
-            sx0 = int(round(x0 + s * gap / slots + gap * 0.1))
-            sx1 = int(round(x0 + (s+1) * gap / slots - gap * 0.1))
-            sx0 = max(0, min(img_w-2, sx0))
-            sx1 = max(sx0+2, min(img_w, sx1))
-            sy0 = max(0, int(round(min(ys[i], ys[i+1]) - 0.15*median_h)))
-            sy1 = min(img_h, int(round(max(ys[i]+hs[i], ys[i+1]+hs[i+1]) + 0.15*median_h)))
+            sx0 = int(round(x0 + s * gap / max(slots, 1) + gap * 0.08))
+            sx1 = int(round(x0 + (s + 1) * gap / max(slots, 1) - gap * 0.08))
+            sx0 = max(0, min(img_w - 2, sx0))
+            sx1 = max(sx0 + 2, min(img_w, sx1))
+            sy0 = max(0, int(round(min(ys[i], ys[i + 1]) - 0.20 * median_h)))
+            sy1 = min(img_h, int(round(max(ys[i] + hs[i], ys[i + 1] + hs[i + 1]) + 0.20 * median_h)))
             roi = gray[sy0:sy1, sx0:sx1]
             if roi.size == 0 or roi.shape[0] < 5 or roi.shape[1] < 3:
                 continue
-            roi_enh = cv2.GaussianBlur(roi, (3,3), 0)
-            # local Otsu on ROI
+            roi_enh = cv2.GaussianBlur(roi, (3, 3), 0)
             _thr, local = cv2.threshold(roi_enh, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-            # choose polarity by minority/centrality
             fg = (local > 0).astype(np.uint8)
-            if fg.mean() > 0.62:
-                local = cv2.bitwise_not(local); fg = (local>0).astype(np.uint8)
-            if fg.mean() < 0.01:
+            if fg.mean() > 0.70:
+                local = cv2.bitwise_not(local)
+                fg = (local > 0).astype(np.uint8)
+            if fg.mean() < 0.01 or fg.mean() > 0.85:
                 continue
-            num, labels, stats, centroids = cv2.connectedComponentsWithStats(local, connectivity=8)
+            num, _labels, stats, centroids = cv2.connectedComponentsWithStats(local, connectivity=8)
             for lbl in range(1, num):
-                bx,by,bw,bh,area = [int(v) for v in stats[lbl]]
-                if bh < 0.35*median_h or bh > 1.4*median_h:
+                bx, by, bw, bh, area = [int(v) for v in stats[lbl]]
+                if bh < 0.30 * median_h or bh > 1.5 * median_h:
                     continue
-                if bw < 0.08*median_w or bw > 1.6*median_w:
+                if bw < 0.06 * median_w or bw > 1.8 * median_w:
                     continue
-                if area < 0.05*bw*bh:
+                if area < 0.04 * bw * bh:
                     continue
-                ar = bw/max(float(bh),1.0)
-                if ar < 0.08 or ar > 1.3:
+                ar = bw / max(float(bh), 1.0)
+                if ar < 0.06 or ar > 1.4:
                     continue
-                cand = {"bbox": (sx0+bx, sy0+by, bw, bh), "area": float(area), "centroid": (sx0+float(centroids[lbl][0]), sy0+float(centroids[lbl][1])), "recovered_from_gap": True}
-                # avoid duplicates
-                if any(abs(cand['bbox'][0]-c['bbox'][0]) < 0.4*median_w and abs(cand['bbox'][1]-c['bbox'][1]) < 0.4*median_h for c in chars+added):
+                cand = {
+                    "bbox": (sx0 + bx, sy0 + by, bw, bh),
+                    "area": float(area),
+                    "centroid": (sx0 + float(centroids[lbl][0]), sy0 + float(centroids[lbl][1])),
+                    "recovered_from_gap": True,
+                }
+                if any(abs(cand['bbox'][0] - c['bbox'][0]) < 0.35 * median_w and abs(cand['bbox'][1] - c['bbox'][1]) < 0.35 * median_h for c in chars + added):
                     continue
                 added.append(cand)
-                insertions.append({"gap_index": i, "bbox": cand["bbox"]})
+                insertions.append({"gap_index": i, "bbox": cand["bbox"], "gap": float(gap), "pitch": float(pitch)})
+                break
         if len(added) >= max_insert:
             break
     if not added:
@@ -1088,8 +1122,15 @@ def _run_segmentation_attempt(
 
     # Gap recovery: re-binarize large gaps locally and insert only real components.
     recovered = []
-    if 0 < len(characters) < 7:
-        chars_plus, recovered = _try_recover_missing_chars(gray, cleaned_binary, characters, cleaned_binary.shape, max_insert=2)
+    if 2 <= len(characters) < max(7, expected_min):
+        chars_plus, recovered = _try_recover_missing_chars(
+            gray,
+            cleaned_binary,
+            characters,
+            cleaned_binary.shape,
+            max_insert=min(2, max(0, expected_max - len(characters))),
+            expected_min=expected_min,
+        )
         if recovered:
             characters = extract_character_crops(plate_image, chars_plus, padding=padding)
             characters.sort(key=lambda item: (int(item["bbox"][1]), int(item["bbox"][0])))
@@ -1202,6 +1243,10 @@ def segment_characters(
     if not isinstance(max_attempts, int) or max_attempts < 1:
         raise ValueError("max_attempts must be an integer >= 1.")
 
+    # Accept float border_margin as ratio for backward/robustness (main passes ratio via border_margin_ratio).
+    if isinstance(border_margin, float) and not isinstance(border_margin, bool):
+        border_margin_ratio = border_margin
+        border_margin = None
     if border_margin is None:
         border_margin = _resolve_border_margin((h, w), border_margin_ratio, min_margin=1)
     if not isinstance(border_margin, int) or isinstance(border_margin, bool) or border_margin < 0:

@@ -439,6 +439,54 @@ def _position_score(image_shape: tuple[int, ...], bbox: dict[str, int]) -> float
     return float(np.exp(-0.5 * ((center_y - 0.67) / 0.20) ** 2))
 
 
+def _dark_frame_penalty(image: np.ndarray, bbox: dict[str, int]) -> float:
+    """Penalize dark/uniform border frames that look plate-like but contain no text."""
+    gray = to_grayscale(image)
+    x, y, w, h = _bbox_to_xywh(bbox)
+    roi = gray[y : y + h, x : x + w]
+    if roi.size == 0 or w < 12 or h < 8:
+        return 0.0
+    m = max(2, int(round(min(h, w) * 0.12)))
+    m = min(m, h // 2, w // 2)
+    if m < 1:
+        return 0.0
+    border = np.concatenate([roi[:m, :].ravel(), roi[-m:, :].ravel(), roi[:, :m].ravel(), roi[:, -m:].ravel()])
+    inner = roi[m : h - m, m : w - m]
+    if inner.size == 0:
+        inner = roi
+    border_mean = float(np.mean(border))
+    inner_mean = float(np.mean(inner))
+    inner_std = float(np.std(inner))
+    # local binarization to estimate text-like interior components
+    inner_blur = cv2.GaussianBlur(inner, (3, 3), 0)
+    _, bw = cv2.threshold(inner_blur, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    # choose polarity with fewer foreground pixels as potential text
+    fg = (bw > 0).astype(np.uint8)
+    if fg.mean() > 0.5:
+        fg = 1 - fg
+    fg_ratio = float(fg.mean())
+    num, _labels, stats, _ = cv2.connectedComponentsWithStats((fg * 255).astype(np.uint8), connectivity=8)
+    plausible = 0
+    for i in range(1, num):
+        _x, _y, cw, ch, area = [int(v) for v in stats[i]]
+        if ch < inner.shape[0] * 0.25 or ch > inner.shape[0] * 0.95:
+            continue
+        ar = cw / max(float(ch), 1.0)
+        if 0.1 <= ar <= 1.2 and area >= 0.003 * inner.size:
+            plausible += 1
+    penalty = 0.0
+    # black frame around brighter/flat interior is a common false positive
+    if border_mean + 18.0 < inner_mean and inner_std < 55.0:
+        penalty += 0.18
+    if border_mean < 70 and inner_std < 45 and plausible <= 1:
+        penalty += 0.18
+    if fg_ratio < 0.01 or plausible == 0:
+        penalty += 0.08
+    if plausible >= 3:
+        penalty *= 0.25
+    return float(min(0.35, penalty))
+
+
 def _score_candidate(
     image: np.ndarray,
     bbox: dict[str, int],
@@ -458,16 +506,23 @@ def _score_candidate(
     border_penalty = 0.0
     x, y, w, h = _bbox_to_xywh(bbox)
     if x <= 2 or y <= 2 or (x + w) >= image.shape[1] - 2 or (y + h) >= image.shape[0] - 2:
-        border_penalty = 0.05
+        border_penalty = 0.12
+    dark_frame_penalty = _dark_frame_penalty(image, bbox)
+    content_penalty = 0.0
+    # Strong geometry but no text-like content: common black border / trim false positive.
+    if char_score < 0.12 and vertical_density < 0.12:
+        content_penalty += 0.10
+    if char_score < 0.05 and contrast_score < 0.20:
+        content_penalty += 0.08
 
     weights = {
-        "aspect": 0.24,
-        "area": 0.14,
+        "aspect": 0.20,
+        "area": 0.12,
         "rectangularity": 0.10,
-        "edge": 0.16,
-        "vertical_density": 0.14,
+        "edge": 0.14,
+        "vertical_density": 0.16,
         "contrast": 0.10,
-        "char": 0.08,
+        "char": 0.14,
         "position": 0.04,
     }
     score = (
@@ -480,6 +535,8 @@ def _score_candidate(
         + weights["char"] * char_score
         + weights["position"] * position_score
         - border_penalty
+        - dark_frame_penalty
+        - content_penalty
     )
     score = float(max(0.0, min(1.0, score)))
 
@@ -500,6 +557,9 @@ def _score_candidate(
         "contrast_score": contrast_score,
         "char_score": char_score,
         "position_score": position_score,
+        "border_penalty": border_penalty,
+        "dark_frame_penalty": dark_frame_penalty,
+        "content_penalty": content_penalty,
     }
 
 
@@ -1507,19 +1567,41 @@ def detect_license_plate(
         boxes = get_bounding_boxes(contours, min_area=min_contour_area)
     stages["contours"] = _draw_boxes(gray, boxes)
 
+    def _content_ok(cand: dict[str, object], *, strict: bool) -> bool:
+        char_score = float(cand.get("char_score", 0.0) or 0.0)
+        vdens = float(cand.get("vertical_edge_density", 0.0) or 0.0)
+        dark_pen = float(cand.get("dark_frame_penalty", 0.0) or 0.0)
+        contrast = float(cand.get("contrast_score", 0.0) or 0.0)
+        edge = float(cand.get("edge_score", 0.0) or 0.0)
+        if char_score < (0.06 if strict else 0.08) and vdens < 0.10:
+            return False
+        if dark_pen >= 0.22 and char_score < 0.12:
+            return False
+        if contrast < 0.08 and char_score < 0.10:
+            return False
+        # black border / trim: strong edges but no text evidence
+        if edge > 0.45 and char_score < 0.05 and vdens < 0.08:
+            return False
+        return True
+
     candidate = None
     selection_reason = "no_candidate"
     if candidates:
-        # Legacy-accepted candidates are always acceptable (no-regression).
-        legacy = [c for c in candidates if bool(c.get("legacy_accepted"))]
-        if legacy:
-            candidate = max(legacy, key=lambda c: float(c.get("score", 0.0)))
-            selection_reason = "legacy_accepted_ranked"
-        else:
-            top = candidates[0]
+        # Prefer candidates with text-like content; legacy is fallback, not authority.
+        content_candidates = [c for c in candidates if _content_ok(c, strict=not bool(c.get("legacy_accepted")))]
+        legacy = [c for c in candidates if bool(c.get("legacy_accepted")) and _content_ok(c, strict=False)]
+        ranked = content_candidates if content_candidates else []
+        if ranked:
+            top = ranked[0]
             if float(top.get("score", 0.0)) >= float(min_score):
                 candidate = top
-                selection_reason = "score_accepted"
+                selection_reason = "legacy_accepted_ranked" if bool(top.get("legacy_accepted")) else "score_accepted"
+        if candidate is None and legacy:
+            # last resort: keep a legacy candidate only if score is decent
+            top_legacy = max(legacy, key=lambda c: (float(c.get("char_score", 0.0) or 0.0), float(c.get("score", 0.0) or 0.0)))
+            if float(top_legacy.get("score", 0.0)) >= max(float(min_score), 0.20):
+                candidate = top_legacy
+                selection_reason = "legacy_accepted_ranked"
 
     score = float(candidate.get("score", 0.0)) if candidate is not None else 0.0
     accepted = candidate is not None

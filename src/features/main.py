@@ -98,6 +98,14 @@ MIN_DETECTION_SCORE = 0.58
 PLATE_PADDING = 0
 APPLY_PERSPECTIVE = True
 REAPPLY_PREPROCESSING = False
+DETECTION_PARAMS = {
+    "min_plate_area": MIN_PLATE_AREA,
+    "aspect_ratio_range": PLATE_ASPECT_RATIO,
+    "min_rectangularity": MIN_RECTANGULARITY,
+    "min_score": MIN_DETECTION_SCORE,
+    "plate_padding": PLATE_PADDING,
+    "apply_perspective": APPLY_PERSPECTIVE,
+}
 
 # Phase 4: feature/model config (deterministic). HOG/LBP require skimage;
 # if unavailable we use deterministic numpy fallbacks (never silent geometric-only).
@@ -109,15 +117,10 @@ MIN_CONFIDENCE = 0.0
 UNKNOWN_CHAR = "?"
 
 # Single source of truth for segmentation params (used by phase 3 and recognition path).
+# Keep defaults from segmentation.py (single source) except explicit, safe overrides.
+# border_margin_ratio is a float ratio resolved per-image inside segment_characters.
 SEGMENTATION_PARAMS = {
-    "min_area": 18.0,
-    "max_area_ratio": 0.45,
-    "min_aspect_ratio": 0.08,
-    "max_aspect_ratio": 1.35,
-    "min_height_ratio": 0.18,
-    "max_height_ratio": 0.98,
-    "min_area_ratio": 0.0008,
-    "border_margin": 0.03,
+    "border_margin_ratio": 0.03,
 }
 
 RESULT_FIELDS = (
@@ -283,6 +286,101 @@ def _safe_text(value: object) -> str:
 # ---------------------------------------------------------------------------
 # Ground truth loading (from existing LPS split annotations)
 # ---------------------------------------------------------------------------
+
+def _cars_annotations_csv(split: str) -> Path:
+    path = SPLITS_DIR / f"{split}_annotations_cars.csv"
+    if not path.is_file():
+        raise FileNotFoundError(f"Missing cars annotation CSV for detection eval: {path}")
+    return path
+
+
+def _load_car_gt_bboxes(split: str) -> dict[str, tuple[int, int, int, int]]:
+    """Load GT car/plate bbox per image stem (x,y,w,h in pixels)."""
+    csv_path = _cars_annotations_csv(split)
+    out: dict[str, tuple[int, int, int, int]] = {}
+    with csv_path.open("r", encoding="utf-8", newline="") as handle:
+        reader = csv.DictReader(handle)
+        required = {"image_path", "x_center", "y_center", "width", "height"}
+        missing = required - set(reader.fieldnames or [])
+        if missing:
+            raise ValueError(f"Cars annotation CSV {csv_path} missing columns: {sorted(missing)}")
+        for row in reader:
+            stem = Path((row.get("image_path") or "").strip()).stem
+            if not stem:
+                continue
+            try:
+                xc = float(row["x_center"]); yc = float(row["y_center"])
+                w = float(row["width"]); h = float(row["height"])
+                # These are normalized YOLO coords in this dataset; convert using image size if available, else keep normalized bbox
+                # but easier: store normalized and compare with normalized pred bbox.
+                out[stem] = (xc, yc, w, h)
+            except Exception:
+                continue
+    return out
+
+
+def _bbox_iou_xywh(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> float:
+    ax, ay, aw, ah = a
+    bx, by, bw, bh = b
+    ax2, ay2 = ax + aw, ay + ah
+    bx2, by2 = bx + bw, by + bh
+    inter_w = max(0.0, min(ax2, bx2) - max(ax, bx))
+    inter_h = max(0.0, min(ay2, by2) - max(ay, by))
+    inter = inter_w * inter_h
+    union = max(0.0, aw * ah) + max(0.0, bw * bh) - inter
+    return float(inter / union) if union > 0 else 0.0
+
+
+def _load_car_gt_bboxes_pixels(split: str) -> dict[str, tuple[float, float, float, float]]:
+    """Load GT car bbox in pixel xywh using split cars annotations metadata.
+
+    Uses the image_path column from the cars annotation CSV (metadata) to locate
+    the image for size; falls back to preprocessed image. No filename heuristics.
+    """
+    csv_path = _cars_annotations_csv(split)
+    out: dict[str, tuple[float, float, float, float]] = {}
+    with csv_path.open("r", encoding="utf-8", newline="") as handle:
+        reader = csv.DictReader(handle)
+        for row in reader:
+            stem = Path((row.get("image_path") or "").strip()).stem
+            if not stem:
+                continue
+            try:
+                xc = float(row["x_center"]); yc = float(row["y_center"])
+                bw = float(row["width"]); bh = float(row["height"])
+            except Exception:
+                continue
+            img_path = None
+            raw_ref = (row.get("image_path") or "").strip()
+            if raw_ref:
+                p = Path(raw_ref)
+                clean = raw_ref.lstrip("./")
+                candidates = [p, (REPO_ROOT / p), (REPO_ROOT / clean), (DATA_DIR / p.name)]
+                for c in candidates:
+                    if c.is_file():
+                        img_path = c
+                        break
+            if img_path is None:
+                # fallback: preprocessed image produced by this pipeline
+                for ext in (".png", ".jpg", ".jpeg"):
+                    p = PREPROCESSED_ROOT / f"{split}_images" / f"{stem}{ext}"
+                    if p.is_file():
+                        img_path = p
+                        break
+            if img_path is None:
+                continue
+            img = _imread(img_path)
+            if img is None:
+                continue
+            ih, iw = img.shape[:2]
+            # cars annotations use normalized YOLO coords
+            x = (xc - bw / 2.0) * iw
+            y = (yc - bh / 2.0) * ih
+            w = bw * iw
+            h = bh * ih
+            out[stem] = (float(x), float(y), float(w), float(h))
+    return out
+
 
 def _lp_class_names() -> list[str]:
     path = DATA_DIR / "raw" / "lps" / "classes.txt"
@@ -923,6 +1021,12 @@ def _process_split(split: str) -> dict[str, object]:
     gap_recoveries = 0
     reject_hist: dict[str, int] = {}
 
+    car_gt = _load_car_gt_bboxes_pixels(split)
+    det_ious: list[float] = []
+    det_hits = 0
+    det_missed = 0
+    det_wrong = 0
+
     for index, (source_label, source_path) in enumerate(sources, start=1):
         preprocessed_path = _preprocessed_input(split, source_path)
         input_path = source_path
@@ -1021,6 +1125,18 @@ def _process_split(split: str) -> dict[str, object]:
 
         bbox = detection["bbox"]
         bbox_values = bbox if bbox is not None else (None, None, None, None)
+        gt_bbox = car_gt.get(stem)
+        if gt_bbox is not None:
+            if bbox is None:
+                det_missed += 1
+                det_ious.append(0.0)
+            else:
+                iou = _bbox_iou_xywh((float(bbox[0]), float(bbox[1]), float(bbox[2]), float(bbox[3])), gt_bbox)
+                det_ious.append(iou)
+                if iou >= 0.5:
+                    det_hits += 1
+                else:
+                    det_wrong += 1
         rows.append({
             "image": annotated_path.name,
             "source": source_label,
@@ -1053,6 +1169,8 @@ def _process_split(split: str) -> dict[str, object]:
     # detections.csv written/updated later after recognition fills text
     exact_counts = {k: sum(1 for n in char_counts if n == k) for k in (5, 6, 7, 8)}
     top_rejects = dict(sorted(reject_hist.items(), key=lambda kv: (-kv[1], kv[0]))[:8])
+    if det_ious:
+        print(f"[det] {split}: mean_iou={stats.get('det_mean_iou',0.0):.3f} iou>=0.5={stats.get('det_iou_ge_0_5',0)}/{stats.get('det_gt_count',0)} wrong_box={stats.get('det_wrong_box',0)} missed={stats.get('det_missed',0)}")
     print(_format_split_summary(split, stats, char_counts, exact_counts=exact_counts, reject_hist=top_rejects, fallback_plates=fallback_plates, gap_recoveries=gap_recoveries))
     return {"split": split, "rows": rows, "stats": stats, "char_counts": char_counts, "fallback_plates": fallback_plates, "gap_recoveries": gap_recoveries, "reject_hist": top_rejects}
 
@@ -1090,6 +1208,9 @@ def _load_or_train_model(
         "grid": "v1_svm_knn_rf_small",
         "train_ids": train_ids,
         "format_prior_min_ratio": FORMAT_PRIOR_MIN_RATIO,
+        # include pipeline configs that change training data distribution
+        "segmentation_params": SEGMENTATION_PARAMS,
+        "detection_params": DETECTION_PARAMS,
     }
     cfg_hash = _config_hash(cfg_payload)
     model_path = _model_artifact_path()
@@ -1221,13 +1342,18 @@ def main() -> None:
 
     metrics = {}
     for split in SPLITS:
-        metrics[split] = _evaluate_rows(
+        m = _evaluate_rows(
             split_results[split]["rows"],
             gt_maps[split],
             min_confidence=MIN_CONFIDENCE,
             unknown_char=UNKNOWN_CHAR,
             plate_format=plate_format,
         )
+        # include pipeline/segmentation/detection stats for diagnosis (same run)
+        stats = dict(split_results[split].get("stats", {}))
+        # don't duplicate bulky nested objects beyond what's useful
+        m["pipeline_stats"] = stats
+        metrics[split] = m
 
     metrics_out = {
         "config": {
@@ -1238,6 +1364,8 @@ def main() -> None:
             "unknown_char": UNKNOWN_CHAR,
             "plate_format_inferred_from_train": plate_format,
             "model_artifact": str(_model_artifact_path().relative_to(REPO_ROOT)),
+            "segmentation_params": SEGMENTATION_PARAMS,
+            "detection_params": DETECTION_PARAMS,
         },
         "model_metadata": metadata,
         "splits": metrics,
