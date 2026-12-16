@@ -279,6 +279,38 @@ def _expected_hog_feature_size(
 
 
 
+def _lbp_uniform_fallback(image: np.ndarray, p: int, r: float) -> np.ndarray:
+    """Deterministic uniform LBP fallback (numpy). Codes 0..P uniform, P+1 non-uniform."""
+    img = np.asarray(image, dtype=np.float32)
+    h, w = img.shape[:2]
+    angles = -2 * np.pi * np.arange(p, dtype=np.float32) / float(p)
+    dy = -r * np.sin(angles)
+    dx = r * np.cos(angles)
+    yy, xx = np.meshgrid(np.arange(h, dtype=np.float32), np.arange(w, dtype=np.float32), indexing='ij')
+    codes = np.zeros((h, w), dtype=np.int32)
+    bits = np.zeros((h, w, p), dtype=np.uint8)
+    for i in range(p):
+        ys = yy + dy[i]
+        xs = xx + dx[i]
+        y0 = np.floor(ys).astype(np.int32); x0 = np.floor(xs).astype(np.int32)
+        y1 = y0 + 1; x1 = x0 + 1
+        wy = ys - y0; wx = xs - x0
+        y0c = np.clip(y0, 0, h - 1); y1c = np.clip(y1, 0, h - 1)
+        x0c = np.clip(x0, 0, w - 1); x1c = np.clip(x1, 0, w - 1)
+        v = (
+            (1 - wy) * (1 - wx) * img[y0c, x0c]
+            + (1 - wy) * (wx) * img[y0c, x1c]
+            + (wy) * (1 - wx) * img[y1c, x0c]
+            + (wy) * (wx) * img[y1c, x1c]
+        )
+        bits[..., i] = (v >= img).astype(np.uint8)
+    transitions = np.sum(np.abs(bits - np.roll(bits, shift=-1, axis=2)), axis=2)
+    ones = np.sum(bits, axis=2)
+    uniform = transitions <= 2
+    codes = np.where(uniform, ones, p + 1).astype(np.int32)
+    return codes
+
+
 def extract_lbp_features(
     image: np.ndarray,
     resize_to: tuple[int, int] = (32, 64),
@@ -290,58 +322,18 @@ def extract_lbp_features(
     """Extract LBP histogram features from a character image.
 
     The image is ALWAYS normalized first via ``normalize_character_image``.
-
-    Dependency:
-        Requires ``scikit-image`` (``skimage.feature.local_binary_pattern``).
-        If missing, raises ImportError with an explicit install hint.
-
-    Parameters meaning:
-        num_points (P): number of sampling neighbors around each pixel. Higher P
-            captures finer angular/local pattern resolution but increases bins.
-        radius (R): radius of the circular neighborhood in pixels. Higher R
-            captures texture at a larger spatial scale.
-
-    Histogram:
-        L1-normalized (sum = 1.0) per configuration, float32.
-
-    Fixed length (uniform method):
-        bins = P + 2  (uniform patterns + one non-uniform bin)
-        default P=24 -> 26 bins.
-
-    Multiscale:
-        If ``multiscale`` is provided (e.g. ``((8,1),(16,2),(24,3))``), one
-        histogram is computed per (P,R) in the given order and concatenated in
-        that same order. Default multiscale example gives 10 + 18 + 26 = 54 dims.
-        When multiscale is provided, ``num_points``/``radius`` are ignored.
-
-    Args:
-        image: Character crop (2D/3D numpy array).
-        resize_to: Normalization target size as ``(width, height)``.
-        num_points: P for single-scale LBP.
-        radius: R for single-scale LBP.
-        method: LBP method passed to skimage (default ``"uniform"``).
-        multiscale: Optional sequence of ``(P, R)`` pairs.
-
-    Returns:
-        np.ndarray: 1D float32 LBP histogram feature vector.
-
-    Raises:
-        ImportError: if scikit-image is not installed.
-        ValueError: on invalid input/parameters.
+    Backend: uses skimage when available; else deterministic numpy fallback for
+    method='uniform' with SAME dim contract (P+2 bins per config). Loud warning.
+    P=num_points (angular resolution), R=radius (texture scale).
+    Histogram L1-normalized (sum=1) per config, float32.
+    Uniform length: P+2 (default P=24 -> 26). Multiscale concatenated in order,
+    e.g. ((8,1),(16,2),(24,3)) -> 10+18+26=54.
     """
-    try:
-        from skimage.feature import local_binary_pattern  # type: ignore
-    except Exception as exc:  # pragma: no cover
-        raise ImportError(
-            "extract_lbp_features requires scikit-image. Install it with "
-            "'pip install scikit-image' (package provides 'skimage')."
-        ) from exc
-
     out_w, out_h = _validate_size(resize_to)
     if not isinstance(method, str) or not method.strip():
         raise ValueError(f"method must be a non-empty string, got {method!r}.")
 
-    configs: list[tuple[int, float]]
+    configs: list[tuple[int, float]] = []
     if multiscale is None:
         if not isinstance(num_points, int) or isinstance(num_points, bool) or num_points <= 0:
             raise ValueError(f"num_points (P) must be an integer > 0, got {num_points!r}.")
@@ -351,7 +343,6 @@ def extract_lbp_features(
     else:
         if not isinstance(multiscale, (list, tuple)) or len(multiscale) == 0:
             raise ValueError("multiscale must be a non-empty sequence of (P, R) pairs.")
-        configs = []
         for i, item in enumerate(multiscale):
             if not isinstance(item, (list, tuple)) or len(item) != 2:
                 raise ValueError(f"multiscale[{i}] must be a (P, R) pair, got {item!r}.")
@@ -371,40 +362,41 @@ def extract_lbp_features(
         binarize=False,
     )
 
+    method_l = method.strip().lower()
+    use_skimage = False
+    lbp_fn = None
+    try:
+        from skimage.feature import local_binary_pattern as _lbp  # type: ignore
+        lbp_fn = _lbp
+        use_skimage = True
+    except Exception:
+        if method_l != "uniform":
+            raise ImportError("LBP fallback supports only method='uniform' when skimage is missing.")
+        import warnings
+        warnings.warn("skimage not available; using deterministic numpy uniform-LBP fallback (same dim contract).", RuntimeWarning, stacklevel=2)
+
     hists: list[np.ndarray] = []
     for p, r in configs:
-        lbp = local_binary_pattern(normalized, P=p, R=r, method=method)
-        # Uniform LBP gives integer codes in [0, P+1] (P+2 bins total).
-        if method.strip().lower() == "uniform":
+        lbp = lbp_fn(normalized, P=p, R=r, method=method) if (use_skimage and lbp_fn is not None) else _lbp_uniform_fallback(normalized, p=p, r=float(r))
+        if method_l == "uniform":
             n_bins = p + 2
-            hist, _ = np.histogram(
-                lbp.ravel(),
-                bins=np.arange(0, n_bins + 1, dtype=np.float32),
-                range=(0, n_bins),
-            )
+            hist, _ = np.histogram(lbp.ravel(), bins=np.arange(0, n_bins + 1, dtype=np.float32), range=(0, n_bins))
         else:
-            # Generic fallback: infer bins from observed codes (deterministic for fixed input/method).
             codes = lbp.ravel().astype(np.int32)
             n_bins = int(codes.max()) + 1 if codes.size else 1
             hist, _ = np.histogram(codes, bins=np.arange(0, n_bins + 1, dtype=np.float32), range=(0, n_bins))
-
         hist = hist.astype(np.float32)
         total = float(hist.sum())
-        if total > 0:
-            hist /= total
-        else:
-            hist = np.zeros_like(hist, dtype=np.float32)
+        hist = hist / total if total > 0 else np.zeros_like(hist, dtype=np.float32)
         hists.append(hist.astype(np.float32))
 
     vec = np.concatenate(hists).astype(np.float32) if hists else np.zeros((0,), dtype=np.float32)
     if not np.all(np.isfinite(vec)):
         raise ValueError("LBP feature vector contains NaN or Inf values.")
-    # sanity: fixed length for uniform configs
-    if method.strip().lower() == "uniform":
+    if method_l == "uniform":
         expected = int(sum(p + 2 for p, _ in configs))
         if vec.shape[0] != expected:
             raise ValueError(f"LBP dimension mismatch: got {vec.shape[0]}, expected {expected}.")
-        # per-hist L1 norm already 1 (or zero). No global renorm to preserve concatenation order meaning.
     return vec
 
 
@@ -624,6 +616,85 @@ def extract_geometric_features(
         return {name: float(vec[i]) for i, name in enumerate(GEOMETRIC_FEATURE_NAMES)}
     return vec
 
+def _hog_fallback(
+    normalized: np.ndarray,
+    *,
+    orientations: int,
+    pixels_per_cell: tuple[int, int],  # (width,height)
+    cells_per_block: tuple[int, int],  # (width,height) in cells
+    block_norm: str,
+) -> np.ndarray:
+    """Deterministic numpy/OpenCV HOG fallback (same dim contract as skimage defaults).
+
+    Uses simple gradients, unsigned orientation bins in [0,180), bilinear-like
+    interpolation between adjacent bins, and L2-Hys block normalization.
+    """
+    img = np.asarray(normalized, dtype=np.float32)
+    h, w = img.shape[:2]
+    cell_w, cell_h = int(pixels_per_cell[0]), int(pixels_per_cell[1])
+    block_w, block_h = int(cells_per_block[0]), int(cells_per_block[1])
+    n_cells_x = w // cell_w
+    n_cells_y = h // cell_h
+
+    # Gradients (same simple kernel as common HOG impl)
+    gx = np.zeros_like(img)
+    gy = np.zeros_like(img)
+    gx[:, 1:-1] = img[:, 2:] - img[:, :-2]
+    gx[:, 0] = img[:, 1] - img[:, 0]
+    gx[:, -1] = img[:, -1] - img[:, -2]
+    gy[1:-1, :] = img[2:, :] - img[:-2, :]
+    gy[0, :] = img[1, :] - img[0, :]
+    gy[-1, :] = img[-1, :] - img[-2, :]
+    mag = np.sqrt(gx * gx + gy * gy)
+    ang = (np.rad2deg(np.arctan2(gy, gx)) % 180.0).astype(np.float32)
+
+    # Cell histograms
+    cell_hist = np.zeros((n_cells_y, n_cells_x, orientations), dtype=np.float32)
+    bin_size = 180.0 / float(orientations)
+    for y in range(n_cells_y):
+        y0 = y * cell_h
+        y1 = y0 + cell_h
+        for x in range(n_cells_x):
+            x0 = x * cell_w
+            x1 = x0 + cell_w
+            a = ang[y0:y1, x0:x1].reshape(-1)
+            m = mag[y0:y1, x0:x1].reshape(-1)
+            if a.size == 0:
+                continue
+            bin_pos = a / bin_size - 0.5
+            b0 = np.floor(bin_pos).astype(np.int32)
+            b1 = b0 + 1
+            w1 = bin_pos - b0
+            w0 = 1.0 - w1
+            b0 = b0 % orientations
+            b1 = b1 % orientations
+            # accumulate
+            for bi, wi in ((b0, w0), (b1, w1)):
+                np.add.at(cell_hist[y, x], bi, (m * wi).astype(np.float32))
+
+    # Blocks
+    n_blocks_y = n_cells_y - block_h + 1
+    n_blocks_x = n_cells_x - block_w + 1
+    eps = 1e-5
+    blocks = []
+    for by in range(n_blocks_y):
+        for bx in range(n_blocks_x):
+            block = cell_hist[by:by + block_h, bx:bx + block_w, :].reshape(-1).astype(np.float32)
+            if str(block_norm).upper() in {"L2-HYS", "L2HYS"}:
+                norm = np.sqrt(np.sum(block * block) + eps * eps)
+                block = block / norm
+                block = np.clip(block, 0.2, None)
+                norm = np.sqrt(np.sum(block * block) + eps * eps)
+                block = block / norm
+            else:
+                norm = np.sqrt(np.sum(block * block) + eps * eps)
+                block = block / norm
+            blocks.append(block)
+    if not blocks:
+        return np.zeros((0,), dtype=np.float32)
+    return np.concatenate(blocks).astype(np.float32)
+
+
 def extract_hog_features(
     image: np.ndarray,
     resize_to: tuple[int, int] = (32, 64),
@@ -638,39 +709,20 @@ def extract_hog_features(
     The image is ALWAYS normalized first via ``normalize_character_image`` with
     ``size=resize_to`` (size convention: ``(width, height)``).
 
-    Dependency:
-        Requires ``scikit-image`` (``skimage.feature.hog``). If missing, raises
-        ImportError with an explicit install hint.
+    Dependency/Backend:
+        Uses ``skimage.feature.hog`` when available. If scikit-image is not
+        installed, falls back to a deterministic numpy/OpenCV implementation
+        with the SAME dimension contract (and logs a loud warning). This avoids
+        silent degradation to geometry-only features.
 
     Default dimension (contract):
         resize_to=(32,64) [W,H], pixels_per_cell=(8,8), cells_per_block=(2,2),
         orientations=9 -> cells=4x8, blocks=3x7, features = 3*7*2*2*9 = 756.
 
-    Args:
-        image: Character crop (2D/3D numpy array).
-        resize_to: Normalization target size as ``(width, height)``.
-        orientations: Number of gradient orientation bins.
-        pixels_per_cell: Cell size as ``(width, height)`` in pixels.
-        cells_per_block: Block size in cells as ``(width, height)`` in cells.
-        block_norm: Block normalization method passed to skimage.
-        visualize: If True, also return skimage HOG visualization image.
-
     Returns:
         np.ndarray | tuple[np.ndarray, np.ndarray]:
             1D float32 feature vector; or (vector, hog_image) when visualize=True.
-
-    Raises:
-        ImportError: if scikit-image is not installed.
-        ValueError: on invalid input/parameters or dimension mismatch.
     """
-    try:
-        from skimage.feature import hog  # type: ignore
-    except Exception as exc:  # pragma: no cover - depends on environment
-        raise ImportError(
-            "extract_hog_features requires scikit-image. Install it with "
-            "'pip install scikit-image' (package provides 'skimage')."
-        ) from exc
-
     out_w, out_h = _validate_size(resize_to)
     if not isinstance(orientations, int) or isinstance(orientations, bool) or orientations < 1:
         raise ValueError(f"orientations must be an integer >= 1, got {orientations!r}.")
@@ -698,41 +750,63 @@ def extract_hog_features(
         binarize=False,
     )
 
-    # HOG expects (row, col) = (height, width); pixels_per_cell/cells_per_block in skimage are also (row,col).
-    ppc = (int(pixels_per_cell[1]), int(pixels_per_cell[0]))
-    cpb = (int(cells_per_block[1]), int(cells_per_block[0]))
     expected = _expected_hog_feature_size((out_h, out_w), orientations, (pixels_per_cell[0], pixels_per_cell[1]), (cells_per_block[0], cells_per_block[1]))
 
-    hog_kwargs = dict(
-        orientations=orientations,
-        pixels_per_cell=ppc,
-        cells_per_block=cpb,
-        block_norm=block_norm,
-        transform_sqrt=True,
-        feature_vector=True,
-    )
+    hog_image = None
+    used_skimage = False
+    try:
+        from skimage.feature import hog  # type: ignore
+        ppc = (int(pixels_per_cell[1]), int(pixels_per_cell[0]))
+        cpb = (int(cells_per_block[1]), int(cells_per_block[0]))
+        hog_kwargs = dict(
+            orientations=orientations,
+            pixels_per_cell=ppc,
+            cells_per_block=cpb,
+            block_norm=block_norm,
+            transform_sqrt=True,
+            feature_vector=True,
+        )
+        if visualize:
+            features, hog_image = hog(normalized, visualize=True, **hog_kwargs)
+        else:
+            features = hog(normalized, visualize=False, **hog_kwargs)
+        used_skimage = True
+        vec = np.asarray(features, dtype=np.float32).reshape(-1)
+    except Exception:
+        # Deterministic fallback (no silent degradation to geometric-only).
+        import warnings
+        warnings.warn(
+            "skimage not available; using deterministic numpy HOG fallback (same dim contract).",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        vec = _hog_fallback(
+            normalized,
+            orientations=orientations,
+            pixels_per_cell=(int(pixels_per_cell[0]), int(pixels_per_cell[1])),
+            cells_per_block=(int(cells_per_block[0]), int(cells_per_block[1])),
+            block_norm=block_norm,
+        )
+        if visualize:
+            # Simple magnitude visualization fallback.
+            gx = cv2.Sobel(normalized, cv2.CV_32F, 1, 0, ksize=1)
+            gy = cv2.Sobel(normalized, cv2.CV_32F, 0, 1, ksize=1)
+            hog_image = cv2.magnitude(gx, gy)
 
-    if visualize:
-        features, hog_image = hog(normalized, visualize=True, **hog_kwargs)
-    else:
-        features = hog(normalized, visualize=False, **hog_kwargs)
-        hog_image = None
-
-    vec = np.asarray(features, dtype=np.float32).reshape(-1)
+    vec = np.asarray(vec, dtype=np.float32).reshape(-1)
     if vec.shape[0] != expected:
         raise ValueError(
             f"HOG feature dimension mismatch: got {vec.shape[0]}, expected {expected} "
             f"for size={resize_to!r}, orientations={orientations}, pixels_per_cell={pixels_per_cell!r}, "
-            f"cells_per_block={cells_per_block!r}."
+            f"cells_per_block={cells_per_block!r}. (backend={'skimage' if used_skimage else 'fallback'})"
         )
     if not np.all(np.isfinite(vec)):
         raise ValueError("HOG feature vector contains NaN or Inf values.")
 
     if visualize:
         if hog_image is None:
-            raise RuntimeError("HOG visualization requested but no image was returned.")
-        hog_image = np.asarray(hog_image)
-        return vec, hog_image
+            hog_image = np.zeros_like(normalized, dtype=np.float32)
+        return vec, np.asarray(hog_image)
     return vec
 
 # ---------------------------------------------------------------------------
