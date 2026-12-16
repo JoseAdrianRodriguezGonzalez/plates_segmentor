@@ -445,23 +445,40 @@ def _score_candidate(
     contour: np.ndarray,
     base: dict[str, float],
 ) -> dict[str, object]:
-    """Combine geometric and content cues into a normalized score."""
-    edge_score = _edge_contrast_score(image, bbox)
-    char_score = _char_cue_score(image, bbox)
-    position_score = _position_score(image.shape, bbox)
+    """Combine geometric and content cues into a normalized score.
+
+    Each cue is normalized to [0, 1] and combined with explicit weights.
+    The score ranks candidates only; hard acceptance is controlled elsewhere.
+    """
+    edge_score = float(np.clip(_edge_contrast_score(image, bbox), 0.0, 1.0))
+    vertical_density = float(np.clip(_vertical_edge_density_score(image, bbox), 0.0, 1.0))
+    contrast_score = float(np.clip(_internal_contrast_score(image, bbox), 0.0, 1.0))
+    char_score = float(np.clip(_char_cue_score(image, bbox), 0.0, 1.0))
+    position_score = float(np.clip(_position_score(image.shape, bbox), 0.0, 1.0))
     border_penalty = 0.0
     x, y, w, h = _bbox_to_xywh(bbox)
     if x <= 2 or y <= 2 or (x + w) >= image.shape[1] - 2 or (y + h) >= image.shape[0] - 2:
         border_penalty = 0.05
 
-    # Weighted sum in [0, 1-ish], then clipped.
+    weights = {
+        "aspect": 0.24,
+        "area": 0.14,
+        "rectangularity": 0.10,
+        "edge": 0.16,
+        "vertical_density": 0.14,
+        "contrast": 0.10,
+        "char": 0.08,
+        "position": 0.04,
+    }
     score = (
-        0.30 * float(base["aspect_score"])
-        + 0.20 * float(base["area_score"])
-        + 0.12 * min(1.0, float(base["rectangularity"]) / 0.65)
-        + 0.15 * edge_score
-        + 0.18 * char_score
-        + 0.05 * position_score
+        weights["aspect"] * float(base["aspect_score"])
+        + weights["area"] * float(base["area_score"])
+        + weights["rectangularity"] * min(1.0, float(base["rectangularity"]) / 0.70)
+        + weights["edge"] * edge_score
+        + weights["vertical_density"] * vertical_density
+        + weights["contrast"] * contrast_score
+        + weights["char"] * char_score
+        + weights["position"] * position_score
         - border_penalty
     )
     score = float(max(0.0, min(1.0, score)))
@@ -473,12 +490,15 @@ def _score_candidate(
         "bbox": bbox,
         "contour": contour,
         "score": score,
+        "score_weights": weights,
         "area": area,
         "aspect_ratio": float(base["aspect_ratio"]),
         "rectangularity": float(base["rectangularity"]),
         "relative_area": float(base["relative_area"]),
-        "edge_score": float(edge_score),
-        "char_score": float(char_score),
+        "edge_score": edge_score,
+        "vertical_edge_density": vertical_density,
+        "contrast_score": contrast_score,
+        "char_score": char_score,
         "position_score": position_score,
     }
 
@@ -490,6 +510,7 @@ def _candidate_from_contour(
     min_area: float,
     aspect_ratio_range: tuple[float, float],
     min_rectangularity: float,
+    strict_gates: bool = True,
 ) -> dict[str, object] | None:
     """Build a scored candidate from one contour, or return ``None``."""
     if not isinstance(contour, np.ndarray) or contour.size == 0:
@@ -509,14 +530,17 @@ def _candidate_from_contour(
         height=h,
         image_shape=image.shape,
         aspect_ratio_range=aspect_ratio_range,
+        strict_gates=strict_gates,
     )
     if base is None:
         return None
-    if base["rectangularity"] < min_rectangularity:
+    if strict_gates and base["rectangularity"] < min_rectangularity:
         return None
 
     bbox = {"x": int(x), "y": int(y), "w": int(w), "h": int(h)}
-    return _score_candidate(image, bbox, contour, base)
+    cand = _score_candidate(image, bbox, contour, base)
+    cand["gate_profile"] = "strict" if strict_gates else "legacy_fallback"
+    return cand
 
 
 def _candidate_from_rect(
@@ -527,6 +551,7 @@ def _candidate_from_rect(
     min_area: float,
     aspect_ratio_range: tuple[float, float],
     min_rectangularity: float,
+    strict_gates: bool = True,
 ) -> dict[str, object] | None:
     """Build a scored candidate from a rectangle and source contour."""
     x, y, w, h = (int(rect[0]), int(rect[1]), int(rect[2]), int(rect[3]))
@@ -544,14 +569,17 @@ def _candidate_from_rect(
         height=h,
         image_shape=image.shape,
         aspect_ratio_range=aspect_ratio_range,
+        strict_gates=strict_gates,
     )
     if base is None:
         return None
-    if base["rectangularity"] < min_rectangularity * 0.75:
+    if strict_gates and base["rectangularity"] < min_rectangularity * 0.75:
         return None
 
     bbox = {"x": x, "y": y, "w": w, "h": h}
-    return _score_candidate(image, bbox, contour, base)
+    cand = _score_candidate(image, bbox, contour, base)
+    cand["gate_profile"] = "strict" if strict_gates else "legacy_fallback"
+    return cand
 
 
 def generate_plate_candidates(
@@ -560,14 +588,14 @@ def generate_plate_candidates(
     min_plate_area: float = 500,
     aspect_ratio_range: tuple[float, float] = (1.2, 6.8),
     min_rectangularity: float = 0.25,
+    strict_gates: bool = True,
 ) -> list[dict[str, object]]:
     """Generate deduplicated plate candidates from multiple feature routes.
 
-    The routes target the same visual cue from different angles: horizontal
-    gradients (Sobel X), dark-on-light characters (black-hat), bright plate
-    regions (top-hat) and local contrast (morphological gradient). Each binary
-    mask is closed horizontally so character fragments merge into a plate-sized
-    contour before contour extraction.
+    Routes target plate cues from different angles: horizontal gradients (Sobel X),
+    dark-on-light characters (black-hat), bright plate regions (top-hat) and local
+    contrast (morphological gradient). Each binary mask is closed horizontally so
+    character fragments merge into a plate-sized contour before contour extraction.
     """
     validate_image(image)
     gray = to_grayscale(image)
@@ -589,14 +617,14 @@ def generate_plate_candidates(
     gradient_binary, _ = binarize_image(gradient, method="otsu")
 
     routes = [
-        _close_binary(sobel_binary, (41, 5)),
-        _close_binary(tophat_binary, (21, 3)),
-        _close_binary(blackhat_binary, (17, 3)),
-        _close_binary(gradient_binary, (17, 3)),
+        ("sobel", _close_binary(sobel_binary, (41, 5))),
+        ("tophat", _close_binary(tophat_binary, (21, 3))),
+        ("blackhat", _close_binary(blackhat_binary, (17, 3))),
+        ("gradient", _close_binary(gradient_binary, (17, 3))),
     ]
 
     candidates: list[dict[str, object]] = []
-    for binary in routes:
+    for route_name, binary in routes:
         for contour in find_contours(binary):
             candidate = _candidate_from_contour(
                 contour,
@@ -604,8 +632,10 @@ def generate_plate_candidates(
                 min_area=min_area,
                 aspect_ratio_range=aspect_ratio_range,
                 min_rectangularity=min_rectangularity,
+                strict_gates=strict_gates,
             )
             if candidate is not None:
+                candidate["route"] = route_name
                 candidates.append(candidate)
 
             rect = cv2.minAreaRect(contour)
@@ -618,8 +648,10 @@ def generate_plate_candidates(
                 min_area=min_area,
                 aspect_ratio_range=aspect_ratio_range,
                 min_rectangularity=min_rectangularity,
+                strict_gates=strict_gates,
             )
             if rect_candidate is not None:
+                rect_candidate["route"] = f"{route_name}_rect"
                 candidates.append(rect_candidate)
 
     candidates.sort(key=lambda item: float(item["score"]), reverse=True)
@@ -637,6 +669,60 @@ def generate_plate_candidates(
             kept.append(candidate)
     kept.sort(key=lambda item: float(item["score"]), reverse=True)
     return kept
+
+
+def _legacy_plate_candidates(
+    gray: np.ndarray,
+    *,
+    min_plate_area: float,
+    aspect_ratio_range: tuple[float, float],
+    min_rectangularity: float,
+) -> list[dict[str, object]]:
+    """Legacy route (blackhat+otsu+geometric selector) for no-regression."""
+    bh = apply_blackhat(gray)
+    binary, _ = binarize_image(bh, method="otsu")
+    contours = find_contours(binary)
+    legacy = select_plate_candidate(
+        contours,
+        gray.shape,
+        min_area=min_plate_area,
+        aspect_ratio_range=aspect_ratio_range,
+        min_rectangularity=min_rectangularity,
+        image=None,
+    )
+    if legacy is None:
+        return []
+    bbox = legacy["bbox"]
+    candidate = _candidate_from_contour(
+        legacy["contour"],
+        gray,
+        min_area=float(min_plate_area),
+        aspect_ratio_range=aspect_ratio_range,
+        min_rectangularity=min_rectangularity,
+        strict_gates=False,
+    )
+    if candidate is None:
+        candidate = {
+            "bbox": {"x": int(bbox["x"]), "y": int(bbox["y"]), "w": int(bbox["w"]), "h": int(bbox["h"])},
+            "contour": legacy["contour"],
+            "score": 0.0,
+            "area": float(legacy.get("area", bbox["w"] * bbox["h"])),
+            "aspect_ratio": float(legacy.get("aspect_ratio", bbox["w"] / max(bbox["h"], 1))),
+            "rectangularity": float(legacy.get("rectangularity", 0.0)),
+            "relative_area": float(legacy.get("relative_area", 0.0)),
+            "edge_score": 0.0,
+            "vertical_edge_density": 0.0,
+            "contrast_score": 0.0,
+            "char_score": 0.0,
+            "position_score": 0.0,
+        }
+    candidate["route"] = "legacy_blackhat_otsu"
+    candidate["legacy_accepted"] = True
+    candidate["gate_profile"] = "legacy_accepted"
+    # Preserve old acceptance; score ranks among accepted candidates.
+    candidate["legacy_score"] = float(legacy.get("score", 0.0))
+    candidate["score"] = max(float(candidate.get("score", 0.0)), 0.35 + 0.5 * float(legacy.get("score", 0.0)))
+    return [candidate]
 
 
 def select_plate_candidate(
@@ -1085,8 +1171,12 @@ def _candidate_base_score(
     height: int,
     image_shape: tuple[int, ...],
     aspect_ratio_range: tuple[float, float],
+    strict_gates: bool = True,
 ) -> dict[str, float] | None:
-    """Compute geometric priors for a plate candidate."""
+    """Compute geometric priors for a plate candidate.
+
+    When ``strict_gates`` is False, only impossible geometry is rejected.
+    """
     image_height, image_width = float(image_shape[0]), float(image_shape[1])
     image_area = image_height * image_width
     if width <= 0 or height <= 0 or image_area <= 0:
@@ -1094,37 +1184,37 @@ def _candidate_base_score(
 
     aspect_ratio = float(width) / float(height)
     min_ratio, max_ratio = (float(value) for value in aspect_ratio_range)
-    if not min_ratio <= aspect_ratio <= max_ratio:
+    if strict_gates and not min_ratio <= aspect_ratio <= max_ratio:
         return None
 
     rectangularity = float(area) / float(width * height)
     relative_area = float(area) / image_area
-    if not 0.0005 <= relative_area <= 0.15:
-        return None
+    if strict_gates:
+        if not 0.0003 <= relative_area <= 0.35:
+            return None
+    else:
+        if not 0.00005 <= relative_area <= 0.95:
+            return None
 
-    target_ratio = 2.9
-    aspect_score = float(np.exp(-0.5 * ((aspect_ratio - target_ratio) / 1.1) ** 2))
-    target_relative_area = 0.0087
+    target_ratio = min(max(4.0, min_ratio), max_ratio)
+    aspect_score = float(np.exp(-0.5 * ((aspect_ratio - target_ratio) / 1.2) ** 2))
+    target_relative_area = 0.01
     area_score = float(
         np.exp(
             -0.5
             * (
                 (np.log(max(relative_area, 1e-9)) - np.log(target_relative_area))
-                / np.log(2.2)
+                / 1.2
             )
             ** 2
         )
     )
-    rectangularity_score = min(1.0, rectangularity / 0.65)
-    score = 0.35 * aspect_score + 0.25 * area_score + 0.15 * rectangularity_score
     return {
         "aspect_ratio": aspect_ratio,
         "relative_area": relative_area,
         "rectangularity": rectangularity,
         "aspect_score": aspect_score,
         "area_score": area_score,
-        "rectangularity_score": rectangularity_score,
-        "base_score": score,
     }
 
 
@@ -1160,6 +1250,45 @@ def _edge_contrast_score(
     return 0.6 * edge_score + 0.4 * bright_score
 
 
+def _vertical_edge_density_score(image: np.ndarray, bbox: dict[str, int]) -> float:
+    """Measure vertical edge density inside a bbox (text/plate strokes)."""
+    gray = to_grayscale(image)
+    x, y, w, h = _bbox_to_xywh(bbox)
+    h_img, w_img = gray.shape[:2]
+    x0, y0 = max(0, x), max(0, y)
+    x1, y1 = min(w_img, x + w), min(h_img, y + h)
+    roi = gray[y0:y1, x0:x1]
+    if roi.size == 0 or roi.shape[0] < 8 or roi.shape[1] < 16:
+        return 0.0
+    gx = np.abs(cv2.Sobel(roi, cv2.CV_32F, 1, 0, ksize=3))
+    # Normalize by local max to be scale-invariant across exposures.
+    denom = float(np.percentile(gx, 95)) + 1e-3
+    strong = gx > max(20.0, 0.35 * denom)
+    density = float(strong.mean())
+    # Typical plate text has moderate vertical-edge density; too little/too much is bad.
+    return float(np.exp(-0.5 * ((density - 0.10) / 0.06) ** 2))
+
+
+def _internal_contrast_score(image: np.ndarray, bbox: dict[str, int]) -> float:
+    """Reward bboxes whose interior has text-like contrast."""
+    gray = to_grayscale(image)
+    x, y, w, h = _bbox_to_xywh(bbox)
+    h_img, w_img = gray.shape[:2]
+    x0, y0 = max(0, x), max(0, y)
+    x1, y1 = min(w_img, x + w), min(h_img, y + h)
+    roi = gray[y0:y1, x0:x1]
+    if roi.size == 0:
+        return 0.0
+    std = float(roi.std())
+    # Otsu spread: bimodal (dark text / light plate) gives larger class separation.
+    blur = cv2.GaussianBlur(roi, (3, 3), 0)
+    _thr, otsu = cv2.threshold(blur, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    fg = float((otsu > 0).mean())
+    fg_score = float(np.exp(-0.5 * ((fg - 0.35) / 0.20) ** 2))
+    std_score = min(1.0, std / 45.0)
+    return 0.5 * std_score + 0.5 * fg_score
+
+
 def _char_cue_score(image: np.ndarray, bbox: dict[str, int]) -> float:
     """Estimate whether a bbox contains plate-like character components."""
     gray = to_grayscale(image)
@@ -1187,20 +1316,21 @@ def _char_cue_score(image: np.ndarray, bbox: dict[str, int]) -> float:
         25,
         10,
     )
+    binary = cv2.morphologyEx(binary, cv2.MORPH_OPEN, np.ones((2, 2), np.uint8), iterations=1)
     contours = list(cv2.findContours(binary, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[-2])
 
     count = 0
     crop_h, crop_w = resized.shape[:2]
     for contour in contours:
         cx, cy, cw, ch = cv2.boundingRect(contour)
-        if ch < 0.35 * crop_h or ch > 0.95 * crop_h:
+        if ch < 0.30 * crop_h or ch > 0.98 * crop_h:
             continue
-        if cw < 0.02 * crop_w or cw > 0.25 * crop_w:
+        if cw < 0.015 * crop_w or cw > 0.35 * crop_w:
             continue
-        if cw / float(ch) > 1.2:
+        if cw / float(max(ch, 1)) > 1.3:
             continue
-        fill = cv2.contourArea(contour) / float(cw * ch)
-        if fill < 0.15:
+        fill = cv2.contourArea(contour) / float(max(cw * ch, 1))
+        if fill < 0.12:
             continue
         count += 1
 
@@ -1239,6 +1369,25 @@ def draw_plate_bbox(
     return canvas
 
 
+def _expand_bbox(
+    bbox: dict[str, int],
+    image_shape: tuple[int, ...],
+    margin_ratio: float = 0.03,
+) -> dict[str, int]:
+    """Expand a bbox by a small margin and clamp to image bounds."""
+    x, y, w, h = _bbox_to_xywh(bbox)
+    img_h, img_w = int(image_shape[0]), int(image_shape[1])
+    mx = int(round(w * float(margin_ratio)))
+    my = int(round(h * float(margin_ratio)))
+    x0 = max(0, x - mx)
+    y0 = max(0, y - my)
+    x1 = min(img_w, x + w + mx)
+    y1 = min(img_h, y + h + my)
+    if x1 <= x0 or y1 <= y0:
+        return {"x": x, "y": y, "w": w, "h": h}
+    return {"x": x0, "y": y0, "w": x1 - x0, "h": y1 - y0}
+
+
 def detect_license_plate(
     image: np.ndarray,
     *,
@@ -1254,6 +1403,7 @@ def detect_license_plate(
     min_score: float = 0.0,
     plate_padding: int = 0,
     apply_perspective: bool = True,
+    bbox_margin_ratio: float = 0.03,
 ) -> dict[str, object]:
     """Run the Phase 2 pipeline and return the detected plate contract.
 
@@ -1273,6 +1423,8 @@ def detect_license_plate(
             Use 0.0 to keep legacy "always pick best candidate" behavior.
         plate_padding (int): Padding around the saved plate crop.
         apply_perspective (bool): Whether to attempt perspective correction.
+        bbox_margin_ratio (float): Extra margin (ratio of bbox size) added to
+            the selected bbox before cropping, then clamped to image bounds.
 
     Returns:
         dict[str, object]: Result with ``found``, ``bbox`` as ``(x, y, w, h)``
@@ -1313,14 +1465,40 @@ def detect_license_plate(
         min_plate_area=min_plate_area,
         aspect_ratio_range=aspect_ratio_range,
         min_rectangularity=min_rectangularity,
+        strict_gates=True,
     )
+    legacy_candidates = _legacy_plate_candidates(
+        gray,
+        min_plate_area=min_plate_area,
+        aspect_ratio_range=aspect_ratio_range,
+        min_rectangularity=min_rectangularity,
+    )
+    # Union: keep legacy-accepted candidates, rank by new score only.
+    merged = list(candidates) + list(legacy_candidates)
+    merged.sort(key=lambda item: float(item.get("score", 0.0)), reverse=True)
+    deduped: list[dict[str, object]] = []
+    for cand in merged:
+        dup = False
+        for i, other in enumerate(deduped):
+            if _bbox_iou(cand["bbox"], other["bbox"]) >= 0.45:
+                dup = True
+                # Prefer accepted legacy route on tie-equivalence, else higher score.
+                if bool(cand.get("legacy_accepted")) and not bool(other.get("legacy_accepted")):
+                    deduped[i] = cand
+                elif float(cand.get("score", 0.0)) > float(other.get("score", 0.0)):
+                    deduped[i] = cand
+                break
+        if not dup:
+            deduped.append(cand)
+    candidates = deduped
+
     boxes = [
         {
             "x": c["bbox"]["x"],
             "y": c["bbox"]["y"],
             "w": c["bbox"]["w"],
             "h": c["bbox"]["h"],
-            "area": c["area"],
+            "area": c.get("area", c["bbox"]["w"] * c["bbox"]["h"]),
         }
         for c in candidates[:10]
     ]
@@ -1329,9 +1507,22 @@ def detect_license_plate(
         boxes = get_bounding_boxes(contours, min_area=min_contour_area)
     stages["contours"] = _draw_boxes(gray, boxes)
 
-    candidate = candidates[0] if candidates else None
-    score = float(candidate["score"]) if candidate is not None else 0.0
-    accepted = candidate is not None and score >= float(min_score)
+    candidate = None
+    selection_reason = "no_candidate"
+    if candidates:
+        # Legacy-accepted candidates are always acceptable (no-regression).
+        legacy = [c for c in candidates if bool(c.get("legacy_accepted"))]
+        if legacy:
+            candidate = max(legacy, key=lambda c: float(c.get("score", 0.0)))
+            selection_reason = "legacy_accepted_ranked"
+        else:
+            top = candidates[0]
+            if float(top.get("score", 0.0)) >= float(min_score):
+                candidate = top
+                selection_reason = "score_accepted"
+
+    score = float(candidate.get("score", 0.0)) if candidate is not None else 0.0
+    accepted = candidate is not None
 
     result: dict[str, object] = {
         "found": accepted,
@@ -1342,12 +1533,15 @@ def detect_license_plate(
         "threshold": threshold,
         "score": score,
         "candidate_count": len(candidates),
+        "selection_reason": selection_reason,
+        "used_legacy_fallback": bool(candidate.get("legacy_accepted")) if candidate else False,
         "stages": stages,
     }
     if not accepted or candidate is None:
         return result
 
-    bbox = candidate["bbox"]
+    bbox = _expand_bbox(candidate["bbox"], gray.shape, margin_ratio=float(bbox_margin_ratio))
+    candidate["bbox_expanded"] = bbox
     result["bbox"] = (
         int(bbox["x"]),
         int(bbox["y"]),
