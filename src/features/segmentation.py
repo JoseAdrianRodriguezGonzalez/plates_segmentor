@@ -1122,18 +1122,27 @@ def _run_segmentation_attempt(
 
     # Gap recovery: re-binarize large gaps locally and insert only real components.
     recovered = []
-    if 2 <= len(characters) < max(7, expected_min):
+    gap_debug = {"attempted": False, "reason": "not_needed", "n_before": len(characters)}
+    if 2 <= len(characters) < max(8, expected_min + 1):
+        gap_debug["attempted"] = True
+        gap_debug["reason"] = "running"
         chars_plus, recovered = _try_recover_missing_chars(
             gray,
             cleaned_binary,
             characters,
             cleaned_binary.shape,
-            max_insert=min(2, max(0, expected_max - len(characters))),
+            max_insert=min(3, max(0, expected_max - len(characters))),
             expected_min=expected_min,
         )
+        gap_debug["n_added"] = len(recovered)
         if recovered:
             characters = extract_character_crops(plate_image, chars_plus, padding=padding)
             characters.sort(key=lambda item: (int(item["bbox"][1]), int(item["bbox"][0])))
+            gap_debug["reason"] = "recovered"
+        else:
+            gap_debug["reason"] = "no_evidence"
+    else:
+        gap_debug["reason"] = f"gate_n={len(characters)}"
 
     score = _score_segmentation_attempt(characters, cleaned_binary.shape, expected_min=expected_min, expected_max=expected_max)
     return {
@@ -1155,6 +1164,7 @@ def _run_segmentation_attempt(
         "merges": merges,
         "splits": splits,
         "recovered_gaps": recovered,
+        "gap_debug": gap_debug,
         "params": {
             "enhance_method": enhance_method,
             "clip_limit": clip_limit,

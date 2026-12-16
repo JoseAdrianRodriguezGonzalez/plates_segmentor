@@ -331,37 +331,33 @@ def _bbox_iou_xywh(a: tuple[float, float, float, float], b: tuple[float, float, 
     return float(inter / union) if union > 0 else 0.0
 
 
-def _load_car_gt_bboxes_pixels(split: str) -> dict[str, tuple[float, float, float, float]]:
-    """Load GT car bbox in pixel xywh using split cars annotations metadata.
+def _load_plate_gt_bboxes_pixels(split: str) -> dict[str, tuple[float, float, float, float]]:
+    """Load an approximate plate GT bbox (pixel xywh) from LPS char annotations.
 
-    Uses the image_path column from the cars annotation CSV (metadata) to locate
-    the image for size; falls back to preprocessed image. No filename heuristics.
+    This is a diagnostic proxy: union of GT character boxes per image. It uses
+    existing split metadata (LPS annotations + cars image_path for size) and does
+    not invent labels. Returns empty dict when unavailable.
     """
-    csv_path = _cars_annotations_csv(split)
-    out: dict[str, tuple[float, float, float, float]] = {}
-    with csv_path.open("r", encoding="utf-8", newline="") as handle:
+    lps_csv = _split_lps_annotations_csv(split)
+    cars_csv = _cars_annotations_csv(split)
+    # map stem -> image path/size
+    size_map: dict[str, tuple[int, int, Path]] = {}
+    with cars_csv.open("r", encoding="utf-8", newline="") as handle:
         reader = csv.DictReader(handle)
         for row in reader:
             stem = Path((row.get("image_path") or "").strip()).stem
-            if not stem:
+            if not stem or stem in size_map:
                 continue
-            try:
-                xc = float(row["x_center"]); yc = float(row["y_center"])
-                bw = float(row["width"]); bh = float(row["height"])
-            except Exception:
-                continue
-            img_path = None
             raw_ref = (row.get("image_path") or "").strip()
+            img_path = None
             if raw_ref:
                 p = Path(raw_ref)
                 clean = raw_ref.lstrip("./")
-                candidates = [p, (REPO_ROOT / p), (REPO_ROOT / clean), (DATA_DIR / p.name)]
-                for c in candidates:
+                for c in [p, (REPO_ROOT / p), (REPO_ROOT / clean), (DATA_DIR / p.name)]:
                     if c.is_file():
                         img_path = c
                         break
             if img_path is None:
-                # fallback: preprocessed image produced by this pipeline
                 for ext in (".png", ".jpg", ".jpeg"):
                     p = PREPROCESSED_ROOT / f"{split}_images" / f"{stem}{ext}"
                     if p.is_file():
@@ -373,12 +369,39 @@ def _load_car_gt_bboxes_pixels(split: str) -> dict[str, tuple[float, float, floa
             if img is None:
                 continue
             ih, iw = img.shape[:2]
-            # cars annotations use normalized YOLO coords
+            size_map[stem] = (iw, ih, img_path)
+    grouped: dict[str, list[tuple[float, float, float, float]]] = {}
+    with lps_csv.open("r", encoding="utf-8", newline="") as handle:
+        reader = csv.DictReader(handle)
+        for row in reader:
+            stem = Path((row.get("image_path") or "").strip()).stem
+            if not stem or stem not in size_map:
+                continue
+            try:
+                xc = float(row["x_center"]); yc = float(row["y_center"])
+                bw = float(row["width"]); bh = float(row["height"])
+            except Exception:
+                continue
+            iw, ih, _ = size_map[stem]
             x = (xc - bw / 2.0) * iw
             y = (yc - bh / 2.0) * ih
             w = bw * iw
             h = bh * ih
-            out[stem] = (float(x), float(y), float(w), float(h))
+            grouped.setdefault(stem, []).append((x, y, w, h))
+    out: dict[str, tuple[float, float, float, float]] = {}
+    for stem, boxes in grouped.items():
+        xs = [b[0] for b in boxes]
+        ys = [b[1] for b in boxes]
+        x2s = [b[0] + b[2] for b in boxes]
+        y2s = [b[1] + b[3] for b in boxes]
+        x0, y0, x1, y1 = min(xs), min(ys), max(x2s), max(y2s)
+        # small margin to approximate full plate from char union
+        iw, ih, _ = size_map[stem]
+        mx = 0.15 * (x1 - x0)
+        my = 0.35 * (y1 - y0)
+        x0 = max(0.0, x0 - mx); y0 = max(0.0, y0 - my)
+        x1 = min(float(iw), x1 + mx); y1 = min(float(ih), y1 + my)
+        out[stem] = (x0, y0, max(1.0, x1 - x0), max(1.0, y1 - y0))
     return out
 
 
@@ -1021,7 +1044,7 @@ def _process_split(split: str) -> dict[str, object]:
     gap_recoveries = 0
     reject_hist: dict[str, int] = {}
 
-    car_gt = _load_car_gt_bboxes_pixels(split)
+    plate_gt = _load_plate_gt_bboxes_pixels(split)
     det_ious: list[float] = []
     det_hits = 0
     det_missed = 0
@@ -1087,6 +1110,11 @@ def _process_split(split: str) -> dict[str, object]:
                 fallback_plates += 1
             if isinstance(seg_debug, dict):
                 gap_recoveries += int(len(seg_debug.get("recovered_gaps") or []))
+                gd = seg_debug.get("gap_debug") or {}
+                if isinstance(gd, dict):
+                    reason = str(gd.get("reason", ""))
+                    if reason and reason not in ("not_needed", "recovered"):
+                        reject_hist[f"gap_debug:{reason}"] = reject_hist.get(f"gap_debug:{reason}", 0) + 1
                 for rej in (seg_debug.get("rejected") or []):
                     reason = str((rej or {}).get("reason", "unknown"))
                     reject_hist[reason] = reject_hist.get(reason, 0) + 1
@@ -1125,7 +1153,7 @@ def _process_split(split: str) -> dict[str, object]:
 
         bbox = detection["bbox"]
         bbox_values = bbox if bbox is not None else (None, None, None, None)
-        gt_bbox = car_gt.get(stem)
+        gt_bbox = plate_gt.get(stem)
         if gt_bbox is not None:
             if bbox is None:
                 det_missed += 1
@@ -1170,7 +1198,13 @@ def _process_split(split: str) -> dict[str, object]:
     exact_counts = {k: sum(1 for n in char_counts if n == k) for k in (5, 6, 7, 8)}
     top_rejects = dict(sorted(reject_hist.items(), key=lambda kv: (-kv[1], kv[0]))[:8])
     if det_ious:
-        print(f"[det] {split}: mean_iou={stats.get('det_mean_iou',0.0):.3f} iou>=0.5={stats.get('det_iou_ge_0_5',0)}/{stats.get('det_gt_count',0)} wrong_box={stats.get('det_wrong_box',0)} missed={stats.get('det_missed',0)}")
+        stats["det_mean_iou"] = float(sum(det_ious) / len(det_ious))
+        stats["det_iou_ge_0_5"] = int(sum(1 for v in det_ious if v >= 0.5))
+        stats["det_iou_lt_0_5"] = int(sum(1 for v in det_ious if 0 < v < 0.5))
+        stats["det_wrong_box"] = int(det_wrong)
+        stats["det_missed"] = int(det_missed)
+        stats["det_gt_count"] = int(len(det_ious))
+        print(f"[det] {split}: mean_iou={stats['det_mean_iou']:.3f} iou>=0.5={stats['det_iou_ge_0_5']}/{stats['det_gt_count']} wrong_box={stats['det_wrong_box']} missed={stats['det_missed']}")
     print(_format_split_summary(split, stats, char_counts, exact_counts=exact_counts, reject_hist=top_rejects, fallback_plates=fallback_plates, gap_recoveries=gap_recoveries))
     return {"split": split, "rows": rows, "stats": stats, "char_counts": char_counts, "fallback_plates": fallback_plates, "gap_recoveries": gap_recoveries, "reject_hist": top_rejects}
 

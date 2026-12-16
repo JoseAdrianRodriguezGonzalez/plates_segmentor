@@ -514,6 +514,8 @@ def _score_candidate(
         content_penalty += 0.10
     if char_score < 0.05 and contrast_score < 0.20:
         content_penalty += 0.08
+    if char_score < 0.08 and dark_frame_penalty >= 0.18:
+        content_penalty += 0.12
 
     weights = {
         "aspect": 0.20,
@@ -538,6 +540,10 @@ def _score_candidate(
         - dark_frame_penalty
         - content_penalty
     )
+    # Hard downrank for obvious dark/empty frames (still keep as last-resort candidate).
+    hard_reject = dark_frame_penalty >= 0.26 and char_score < 0.15 and vertical_density < 0.15
+    if hard_reject:
+        score *= 0.35
     score = float(max(0.0, min(1.0, score)))
 
     area = float(cv2.contourArea(contour))
@@ -560,6 +566,7 @@ def _score_candidate(
         "border_penalty": border_penalty,
         "dark_frame_penalty": dark_frame_penalty,
         "content_penalty": content_penalty,
+        "hard_reject_empty_frame": bool(hard_reject),
     }
 
 
@@ -1573,6 +1580,9 @@ def detect_license_plate(
         dark_pen = float(cand.get("dark_frame_penalty", 0.0) or 0.0)
         contrast = float(cand.get("contrast_score", 0.0) or 0.0)
         edge = float(cand.get("edge_score", 0.0) or 0.0)
+        hard_reject = bool(cand.get("hard_reject_empty_frame", False))
+        if hard_reject:
+            return False
         if char_score < (0.06 if strict else 0.08) and vdens < 0.10:
             return False
         if dark_pen >= 0.22 and char_score < 0.12:
@@ -1590,6 +1600,8 @@ def detect_license_plate(
         # Prefer candidates with text-like content; legacy is fallback, not authority.
         content_candidates = [c for c in candidates if _content_ok(c, strict=not bool(c.get("legacy_accepted")))]
         legacy = [c for c in candidates if bool(c.get("legacy_accepted")) and _content_ok(c, strict=False)]
+        # If strict filtering removed everything, keep non-hard-reject candidates by score.
+        relaxed = [c for c in candidates if not bool(c.get("hard_reject_empty_frame", False))]
         ranked = content_candidates if content_candidates else []
         if ranked:
             top = ranked[0]
@@ -1602,6 +1614,13 @@ def detect_license_plate(
             if float(top_legacy.get("score", 0.0)) >= max(float(min_score), 0.20):
                 candidate = top_legacy
                 selection_reason = "legacy_accepted_ranked"
+        if candidate is None and relaxed:
+            top_relaxed = max(relaxed, key=lambda c: (float(c.get("char_score", 0.0) or 0.0), float(c.get("vertical_edge_density", 0.0) or 0.0), float(c.get("score", 0.0) or 0.0)))
+            # accept only if there is some text/edge evidence
+            if float(top_relaxed.get("char_score", 0.0) or 0.0) >= 0.05 or float(top_relaxed.get("vertical_edge_density", 0.0) or 0.0) >= 0.10:
+                if float(top_relaxed.get("score", 0.0)) >= float(min_score):
+                    candidate = top_relaxed
+                    selection_reason = "relaxed_content_ranked"
 
     score = float(candidate.get("score", 0.0)) if candidate is not None else 0.0
     accepted = candidate is not None
