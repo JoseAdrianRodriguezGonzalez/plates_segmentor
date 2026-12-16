@@ -508,6 +508,34 @@ def _polarity_score(
     return float(score), metrics
 
 
+def select_binary_polarity(
+    binary: np.ndarray,
+    *,
+    border_margin: int = 2,
+    min_height_ratio: float = 0.20,
+    max_height_ratio: float = 0.98,
+    min_aspect_ratio: float = 0.08,
+    max_aspect_ratio: float = 1.2,
+    min_area_ratio: float = 0.001,
+    max_area_ratio: float = 0.45,
+) -> tuple[np.ndarray, str, dict[str, object]]:
+    """Public polarity selector: returns (binary, polarity, info).
+
+    Polarity convention: foreground (character strokes) should be white (255)
+    and background black (0). This is the same logic used by segmentation.
+    """
+    return _select_binary_polarity(
+        binary,
+        border_margin=border_margin,
+        min_height_ratio=min_height_ratio,
+        max_height_ratio=max_height_ratio,
+        min_aspect_ratio=min_aspect_ratio,
+        max_aspect_ratio=max_aspect_ratio,
+        min_area_ratio=min_area_ratio,
+        max_area_ratio=max_area_ratio,
+    )
+
+
 def _select_binary_polarity(
     binary: np.ndarray,
     *,
