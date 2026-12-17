@@ -48,6 +48,7 @@ def extract_annotation_metadata(metadata):
                     "category": item["category"],
                     "image_path": item["image_path"],
                     "annotation_path": item["annotation_path"],
+                    "group_id": item["group_id"],
                     **annotation,
                     "bbox_area": width * height,
                     "aspect_ratio": width / height if height > 0 else None,

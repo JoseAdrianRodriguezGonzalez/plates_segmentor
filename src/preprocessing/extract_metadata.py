@@ -39,6 +39,13 @@ def extract_files(paths):
     return files
 
 
+def extract_group_id(country, category, image_path):
+    filename = normalize_filename(image_path)
+    category = category if category is not None else country
+
+    return f"{country}_{category}_{filename}"
+
+
 def normalize_filename(path):
     filename = os.path.splitext(os.path.basename(path))[0]
 
@@ -144,6 +151,11 @@ def match_files(annotations, images):
                         "category": None if category == country else category,
                         "image_path": image_path,
                         "annotation_path": annotation_path,
+                        "group_id": extract_group_id(
+                            country,
+                            None if category == country else category,
+                            image_path,
+                        ),
                     }
                 )
                 matched_annotations.add(annotation_path)
@@ -165,6 +177,11 @@ def match_files(annotations, images):
                         "category": None if category == country else category,
                         "image_path": image_path,
                         "annotation_path": annotation_path,
+                        "group_id": extract_group_id(
+                            country,
+                            None if category == country else category,
+                            image_path,
+                        ),
                     }
                 )
 
