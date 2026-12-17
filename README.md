@@ -100,22 +100,15 @@ Componentes principales:
 
 #### Entrenamiento
 Desde la raíz del repositorio, puedes ejecutar el entrenamiento importando/ejecutando el flujo definido en `src/model/swin/train.py`. Por ejemplo, en una sesión de Python:
-
 ```bash
-python -c "from src.model.swin.train import train; train('cars')"
+   python main.py
 ```
-
-Ajusta el argumento del dataset según los archivos disponibles en `data/splits/` (el código construye rutas como `train_images_<dataset>.csv`).
-
-#### Evaluación en prueba
-Para evaluar el mejor checkpoint guardado (por ejemplo `checkpoints/swin_faster_rcnn/best.pth`), usa el flujo de `evaluate.py`:
-
-```bash
-python -c "from src.model.swin.evaluate import evaluate_test; evaluate_test('cars')"
-```
-
 Los resultados de métricas (mAP, etc.) se imprimirán en consola según la implementación actual.
-
+Al haber entrenado el modelo, se guardarán los pesos y se podrán usar para inferencias y para eso podemos correr lo siguiente 
+```bash
+   python predict.py --image "imagen/a/desea"
+```
+Solo le pasas la ruta de la imagen con respecto a la raíz del proyecto, y con eso puedes jugar a probar la detección de placas y letras.
 ## Dataset
 Este proyecto utiliza el conjunto de datos **ELP (English License Plates)**. Consulta el repositorio oficial para descripción, descarga y condiciones de uso:
 
