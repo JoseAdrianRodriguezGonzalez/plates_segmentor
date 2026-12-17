@@ -100,6 +100,9 @@ def save_checkpoint(
     )
 
 
+from dataclasses import replace
+
+
 def train(dataset):
     os.makedirs(CHECKPOINT_DIR, exist_ok=True)
 
@@ -114,7 +117,20 @@ def train(dataset):
     print(f"Training images:   {len(train_loader.dataset)}")
     print(f"Validation images: {len(val_loader.dataset)}")
 
-    model = LicensePlateDetector(CONFIG).to(device)
+    num_classes = {
+        "cars": 2,
+        "lps": 37,
+    }
+
+    if dataset not in num_classes:
+        raise ValueError(f"Unknown dataset: {dataset}")
+
+    model_config = replace(
+        CONFIG,
+        num_classes=num_classes[dataset],
+    )
+
+    model = LicensePlateDetector(model_config).to(device)
 
     optimizer = AdamW(
         model.parameters(),
@@ -165,7 +181,7 @@ def train(dataset):
         print(f"Learning rate: {current_lr:.7f}")
 
         save_checkpoint(
-            os.path.join(CHECKPOINT_DIR, "last.pth"),
+            os.path.join(CHECKPOINT_DIR, f"last_{dataset}.pth"),
             model,
             optimizer,
             scheduler,
@@ -177,7 +193,7 @@ def train(dataset):
             best_map = current_map
 
             save_checkpoint(
-                os.path.join(CHECKPOINT_DIR, "best.pth"),
+                os.path.join(CHECKPOINT_DIR, f"best_{dataset}.pth"),
                 model,
                 optimizer,
                 scheduler,
