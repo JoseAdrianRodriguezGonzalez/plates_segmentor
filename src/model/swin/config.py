@@ -59,4 +59,3 @@ class DetectionConfig:
 
 
 CONFIG = DetectionConfig()
->>>>>>> origin/yolo-clasico
